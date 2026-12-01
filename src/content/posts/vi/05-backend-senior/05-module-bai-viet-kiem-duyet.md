@@ -2,6 +2,7 @@
 title: "Module bài viết, bình luận và kiểm duyệt nội dung"
 description: "thiết kế module đăng bài – sửa – xóa – kiểm duyệt – feed – tìm kiếm – bình luận ở quy mô hàng triệu user, và biết phải kiểm tra gì khi agent viết code cho module này."
 pubDatetime: 2026-11-19T04:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -10,9 +11,28 @@ tags:
 # Module bài viết, bình luận và kiểm duyệt nội dung
 
 **Mục đích:** thiết kế module đăng bài – sửa – xóa – kiểm duyệt – feed – tìm kiếm – bình luận ở quy mô hàng triệu user, và biết phải kiểm tra gì khi agent viết code cho module này.
-Ví dụ xuyên suốt: **LearnHub** (5 triệu user, 200k đồng thời giờ cao điểm). Code minh họa bằng TypeScript + PostgreSQL + Redis, nhưng khái niệm áp dụng cho mọi stack (Java/Spring, Go, .NET, Python…).
+Ví dụ xuyên suốt: **LearnHub** (5 triệu user, 200k đồng thời giờ cao điểm), kèm **Case study thực chiến từ Trip-Tracker (`v0.3`)** về máy trạng thái kiểm duyệt, auto-quarantine, tìm kiếm tiếng Việt với GIN + `pg_trgm` và pipeline xử lý ảnh EXIF-strip. Code minh họa bằng TypeScript + PostgreSQL + Redis, nhưng khái niệm áp dụng cho mọi stack (Java/Spring, Go, .NET, Python…).
 
-**Liên quan:** [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [10-chon-database-nosql-search.md](../06-database-chuyen-sau/10-chon-database-nosql-search.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Search Engines, Caching, Relational Databases, Web Security) · [`roadmap.sh/postgresql-dba`](https://roadmap.sh/postgresql-dba) (GIN Indexes, Full-Text Search, `pg_trgm`)
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Content, Moderation & Search (/backend: Search + Caching + Security)
+├── 1. Content Lifecycle & State Machine
+│   ├── Single transition table + row lock + anti-self-approval + audit_log
+│   └── Optimistic locking (version / If-Match) & Zero Hard Delete (soft delete)
+├── 2. UGC Safety & Media Pipeline
+│   ├── Rich-text allowlist sanitization & CSP
+│   └── Magic bytes check, Sharp EXIF/GPS strip, bounded semaphore, LocalDisk vs S3
+├── 3. Moderation Queue & Abuse Prevention
+│   ├── ugc_reports dedupe index + Auto-Quarantine threshold + SSE push
+│   └── FOR UPDATE SKIP LOCKED claim + Idempotency-Key + atomic toggleLike
+├── 4. Feeds & Vietnamese Full-Text Search
+│   ├── Keyset cursor pagination + fan-out hybrid + Cache-aside / Singleflight
+│   └── Postgres GIN (unaccent + to_tsvector('simple') + pg_trgm) vs OpenSearch/ES
+```
 
 ---
 
@@ -230,7 +250,7 @@ sequenceDiagram
     C->>S3: PUT file
     C->>API: POST /v1/uploads/{id}/complete
     API->>W: job: quét virus, kiểm tra magic bytes, strip EXIF (GPS!), resize, tạo thumbnail
-    W->>S3: lưu public/... ; xóa tmp/
+    W->>S3: lưu public/..., xóa tmp/
     W-->>API: upload.status = ready
 ```
 
@@ -454,6 +474,57 @@ async function toggleLike(userId: number, blogId: number) {
   WHERE blog_id = $1 AND user_id = $2 AND status != 'deleted'
   RETURNING blog_id;
   ```
+
+### 12.2 Case study thực chiến từ Trip-Tracker (v0.3): Moderation State Machine, Auto-Quarantine, GIN Search & EXIF Strip
+
+#### 1. Máy trạng thái kiểm duyệt & Chống tự duyệt (`moderation.ts` & `postgres-admin-gateway.ts`)
+
+- Ở `apps/web/src/server/services/moderation.ts`, bảng `TRANSITIONS` định nghĩa vòng đời chuẩn: `draft -> pending_review` (`submit`), `pending_review -> approved | published | rejected`, `approved -> published`, `rejected -> draft` (`revise`), `published -> archived` (`unpublish`).
+- Ở cổng quản trị (`packages/server-core/src/postgres-admin-gateway.ts`), `POST_TRANSITIONS` chuẩn hóa tác vụ của Moderator/Admin (`pending_review: { approve, approve_and_publish, reject }`, `approved: { publish, reject }`, `published: { unpublish: 'archived' }`). Mọi chuyển đổi đều:
+  1. **Chặn tự duyệt (Anti-self-approval)**: kiểm tra `current.author_id === actor.id` → từ chối.
+  2. **Tăng `version`** và ghi đầy đủ `beforeJson` / `afterJson` vào `audit_log` với `app_scope = 'admin'`.
+
+#### 2. `ugc_reports` Dedupe & Auto-Quarantine qua SSE (`schema/blog.ts` + `0020` + `services/blog.ts`)
+
+- Bảng `ugc_reports` (`apps/web/src/server/db/schema/blog.ts`) kèm partial unique index `ugc_reports_open_dedupe_uidx` trên `(reporter_id, target_type, target_id)` tại migration `0020_explore_posts_and_trip_purposes.sql` — mỗi user chỉ có tối đa 1 báo cáo đang mở cho mỗi đối tượng.
+- Khi người dùng gửi báo cáo (`POST /api/explore/report` hoặc `POST /api/moderation/reports`), `services/blog.ts` đếm số người báo cáo duy nhất đã xác minh email (`emailVerifiedAt IS NOT NULL`) trong **24 giờ** gần nhất. Nếu `EXPLORE_AUTO_QUARANTINE_ENABLED !== 'false'` và đạt ngưỡng `EXPLORE_AUTO_QUARANTINE_THRESHOLD`, hệ thống tự động đặt `isFlaggedHighPriority = true`, `quarantinedAt = now`, ghi audit `post.moderation.auto_quarantine`, và đẩy sự kiện real-time qua kênh SSE `'moderation:queue'`.
+
+```mermaid
+flowchart LR
+    RPT["POST /api/explore/report\n(ugc_reports_open_dedupe_uidx)"] --> CNT{"So reporter emailVerified\ntrong 24h >= THRESHOLD?"}
+    CNT -->|Chua du| LOG["Luu report status='open'"]
+    CNT -->|Dat nguong| QUA["isFlaggedHighPriority = true\nquarantinedAt = now()"]
+    QUA --> SSE["Push SSE 'moderation:queue'\n+ audit post.moderation.auto_quarantine"]
+    SSE --> ADM["Admin Gateway POST_TRANSITIONS\n(actor.id !== author_id)"]
+    ADM -->|approve_and_publish| PUB["published (version + 1)"]
+    ADM -->|reject / unpublish| REJ["rejected / archived + audit_log before/after"]
+```
+
+#### 3. Tìm kiếm tiếng Việt với Postgres GIN + `pg_trgm` (`0014` + `services/library.ts`)
+
+Thay vì dựng ngay cụm Elasticsearch/OpenSearch tốn RAM, Trip-Tracker khai thác tối đa PostgreSQL (và chạy được cả trên `PGlite` WASM):
+
+- Migration `0014_scale_search_indexes_pagination.sql` tạo cột `places.search_text` đã chuẩn hóa dấu tiếng Việt (`replace(unaccent(lower(concat_ws(' ', "name", "area", "description"))), 'đ', 'd')`), đánh đồng thời 2 index GIN:
+  - `places_search_tsv_idx` (`USING gin (to_tsvector('simple', "search_text"))`) cho khớp từ khóa.
+  - `places_search_trgm_idx` (`USING gin ("search_text" gin_trgm_ops)`) cho tìm kiếm gần đúng / sai chính tả nhẹ.
+- `apps/web/src/server/services/library.ts` chuẩn hóa query bằng `normalizeVietnameseSearch()` rồi kết hợp `to_tsvector('simple', search_text) @@ plainto_tsquery('simple', qNorm) OR search_text LIKE %qNorm% OR search_text % qNorm`. So sánh chuyên sâu khi nào giữ Postgres FTS hay chuyển sang search engine riêng xem tại [10-chon-database-nosql-search.md](../06-database-chuyen-sau/10-chon-database-nosql-search.md).
+
+#### 4. Media Upload: Sharp EXIF Strip, Bounded Semaphore & `LocalDiskStorage` (`processor.ts` + `storage/index.ts`)
+
+- Ảnh upload tại `POST /api/trips/[id]/photos` đi qua `processUploadedImage()` (`apps/web/src/server/media/processor.ts`): kiểm tra **magic bytes** (`detectImageMagicBytes`), chặn decompression bomb (`MAX_INPUT_PIXELS = 40_000_000`), giới hạn đồng thời qua `sharpProcessSemaphore` (`sharp.concurrency(2)`, `sharp.cache({ memory: 64, files: 0, items: 50 })`), render lại thành WebP full (`<=1600px`) + thumb (`<=480px`) và **tuyệt đối không gọi `.withMetadata()`** để tước sạch toàn bộ EXIF/GPS/camera metadata.
+- Storage hiện hành là `LocalDiskStorage` (`apps/web/src/server/storage/index.ts`), chia thư mục `<2-hex>/<uuid>.<ext>` và khóa path traversal bằng `SAFE_KEY_PATTERN` + `path.resolve` + `path.sep`. *(Ghi chú ground-truth: `S3MediaStorage` chưa được triển khai — `STORAGE_DRIVER='s3'` hiện mới khai báo trong enum của `packages/shared/src/env.ts`, thuộc Nhánh A bên dưới.)*
+
+---
+
+## Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Presigned S3/R2 Direct Upload + Async Media Worker** | Khi băng thông upload ảnh qua `apps/web` chiếm nghẽn Node.js hoặc cần multi-replica Web không dùng chung đĩa cục bộ | Thêm phụ thuộc Object Storage (S3/R2) và trạng thái ảnh `pending_process -> ready` | (1) Triển khai `S3MediaStorage` cho interface `MediaStorage` trong `storage/index.ts`; (2) Cấp presigned PUT URL upload thẳng lên bucket tạm; (3) Đẩy job qua `apps/worker` chạy `processUploadedImage()` + ClamAV |
+| **Nhánh B — Dedicated Search Engine (OpenSearch / Meilisearch)** | Khi bảng `places` / `posts` vượt hàng triệu bản ghi, query `pg_trgm` gây CPU spike hoặc cần facet + typo-tolerance + custom ranking | Phải duy trì pipeline đồng bộ (eventual consistency), thêm RAM/hạ tầng search cluster | (1) Ghi sự kiện `place.upserted` / `post.published` vào bảng Outbox; (2) Worker đồng bộ sang Meilisearch/OpenSearch với Vietnamese analyzer; (3) Dùng index alias để reindex zero-downtime |
+| **Nhánh C — ML Toxicity/Spam Pipeline & Appeals Queue** | Khi tỷ lệ UGC tăng nhanh khiến Moderator thủ công quá tải hoặc xuất hiện brigading report | Chi phí gọi model ML ngoài, cần xử lý false-positive qua luồng kháng nghị (`appeal`) | (1) Thêm checker spam/toxicity bất đồng bộ trước khi vào hàng đợi `pending_review`; (2) Thêm trọng số uy tín người báo cáo; (3) Tách luồng `appeal` bắt buộc `reviewer !== originalModerator` |
+
+---
 
 ## 13. Lỗi agent AI hay mắc trong module này
 

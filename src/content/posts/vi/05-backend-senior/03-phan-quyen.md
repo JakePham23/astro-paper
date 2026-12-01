@@ -2,6 +2,7 @@
 title: "Phân quyền (Authorization)"
 description: "thiết kế và kiểm tra \"ai được làm gì với tài nguyên nào\": RBAC, ABAC, ReBAC, kiểm tra quyền sở hữu, chống IDOR/BOLA, cô lập multi-tenant, nơi đặt kiểm tra, policy engine, cache..."
 pubDatetime: 2026-11-19T06:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -11,9 +12,31 @@ tags:
 # Phân quyền (Authorization)
 
 **Mục đích:** thiết kế và kiểm tra "ai được làm gì với tài nguyên nào": RBAC, ABAC, ReBAC, kiểm tra quyền sở hữu, chống IDOR/BOLA, cô lập multi-tenant, nơi đặt kiểm tra, policy engine, cache quyền, impersonation có audit.
-**Liên quan:** [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Web Security & APIs) · [`roadmap.sh/api-design`](https://roadmap.sh/api-design) (Authorization: RBAC, ABAC, PBAC, Scopes, BOLA/IDOR)
 
-> Ví dụ TypeScript + PostgreSQL + Redis; mô hình áp dụng cho mọi stack.
+> Ví dụ nền dùng TypeScript + PostgreSQL + Redis cho LearnHub, đối chiếu với **Case study thực chiến từ Trip-Tracker (`v0.3`)** (`guard.ts`, `policies.ts`, `apps/admin` Same-Origin BFF). Xem thêm lớp bảo vệ dữ liệu ở tầng PostgreSQL tại [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md).
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Authorization Architecture (/backend: Web Security + /api-design)
+├── 1. Policy Models (RBAC / ABAC / ReBAC)
+│   ├── RBAC (functional roles), ABAC (state/time attributes), ReBAC (resource graph)
+│   └── Pure centralized policy functions vs External engines (OPA / Cedar / SpiceDB)
+├── 2. Route Enforcement & Deny-by-Default
+│   ├── Route wrappers (guard.ts) + automated route-inventory CI guard
+│   └── Worker-only S2S auth (withWorkerRoute + timingSafeEqual)
+├── 3. Object & Field-Level Defense (Anti-IDOR / Anti-Mass-Assignment)
+│   ├── 404 (existence hiding) vs 403 (lacks action permission)
+│   └── SQL-level filtering (WHERE) + assertNoSensitiveBodyFields() + Output DTOs
+├── 4. Multi-Tenant Isolation & Caching
+│   ├── Shared schema + tenant_id + Postgres FORCE RLS (set_config per tx)
+│   └── Permission cache versioning (perm_ver) & fast revocation SLA
+└── 5. Privileged Admin Isolation & Audit
+    ├── Same-Origin BFF (requireAdminBffAccess, getServerAdminActor React.cache)
+    └── Anti-self-approval, Impersonation (act claim), Append-only audit_log
+```
 
 ---
 
@@ -244,6 +267,66 @@ Hỗ trợ khách hàng cần "xem như user X". Làm đúng:
 ## 11. Audit log cho phân quyền
 
 Ghi: cấp/thu hồi role (ai, cho ai, khi nào, lý do), truy cập dữ liệu bằng quyền đặc biệt, impersonation, quyết định từ chối bất thường (nhiều 403/404 liên tiếp — dấu hiệu dò IDOR). Audit log chỉ ghi thêm (append-only), tách quyền khỏi người bị audit.
+
+---
+
+## 11.1 Case study thực chiến từ Trip-Tracker (v0.3): Guard Wrappers, Pure ReBAC/RBAC & Admin Same-Origin BFF
+
+Trip-Tracker áp dụng mô hình **Deny-by-Default phân tầng** xuyên suốt `apps/web` và `apps/admin`, kết hợp giữa kiểm tra tĩnh lúc CI và policy thuần zero-DB lúc runtime:
+
+```mermaid
+flowchart TD
+    REQ["HTTP Request toi Next.js API Route"] --> WRAP{"guard.ts Route Wrapper"}
+    WRAP -->|"withPublicRoute"| PUB["PUBLIC_ROUTE_ALLOWLIST (36 routes)\nroute-inventory.test.ts giam sat"]
+    WRAP -->|"withWorkerRoute"| WRK["x-worker-secret timingSafeEqual\nWORKER_SHARED_SECRET"]
+    WRAP -->|"withOptionalAuthRoute"| OPT["getOptionalSession() -> user | null"]
+    WRAP -->|"withAuthenticatedRoute"| AUTH["enforceIngressGuards()\n24h ban + enum404 + L1 rate limit"]
+
+    AUTH --> CSRF["verifyCsrfIfNeeded()\n(Bearer mien tru, Cookie bat Origin)"]
+    CSRF --> SESS["requireAuthenticatedRequest()\nDB sessions + deletedAt IS NULL"]
+    SESS --> VER{"requireVerified && !emailVerifiedAt?"}
+    VER -->|Co| E403V["403 EMAIL_NOT_VERIFIED"]
+    VER -->|Khong| ROLE{"policyMeta.roles match?"}
+    ROLE -->|Khong| E403R["recordAuditLog(outcome='denied') -> 403 FORBIDDEN"]
+    ROLE -->|Co| BODY["assertNoSensitiveBodyFields()\nChan role/ownerId/authorId/reviewedBy/version"]
+    BODY --> POL["policies.ts: enforceResourceAccess()\ncan(actor, action, resource)"]
+    POL -->|"!can('read', resource)"| E404["404 NOT_FOUND (an ton tai anti-IDOR)"]
+    POL -->|"can('read') nhung thieu action"| E403A["403 FORBIDDEN"]
+    POL -->|Hop le| OK["Thuc thi Service / DB query"]
+```
+
+### 1. Bốn Route Wrapper & Static Inventory Guard (`apps/web/src/server/authz/guard.ts`)
+
+1. **`withAuthenticatedRoute`**: Mặc định rate limit `600/60s`, `csrf: true`, tải session tươi từ DB (`requireAuthenticatedRequest`), kiểm tra `requireVerified` (`403 EMAIL_NOT_VERIFIED`), và đối chiếu `policyMeta.roles` (nếu sai vai trò → ghi `recordAuditLog(..., outcome: 'denied')` và trả `403 FORBIDDEN`).
+2. **`withOptionalAuthRoute`**: Mặc định `300/60s`, `csrf: true`, gọi `getOptionalSession()` cho các route đọc hỗn hợp (public + cá nhân hóa).
+3. **`withPublicRoute`**: Mặc định `300/60s`, `csrf: false`, hỗ trợ `skipDb`. Mọi route public bắt buộc phải nằm trong `PUBLIC_ROUTE_ALLOWLIST` (36 routes); file kiểm thử `apps/web/src/server/authz/route-inventory.test.ts` quét toàn bộ cây `app/api/**/route.ts` trong CI — chỉ cần quên bọc wrapper hoặc thêm route public trái phép là **CI fail ngay lập tức**.
+4. **`withWorkerRoute`**: Dùng `crypto.timingSafeEqual` đối chiếu header `x-worker-secret` với `WORKER_SHARED_SECRET` cho các endpoint nội bộ mà `apps/worker` gọi.
+5. **Chống Mass Assignment tập trung**: `assertNoSensitiveBodyFields()` từ chối thẳng (`400 VALIDATION_ERROR`) nếu JSON body chứa bất kỳ khóa nhạy cảm nào trong `['role', 'ownerId', 'authorId', 'reviewedBy', 'version']`.
+
+### 2. Pure Zero-DB Policy & Scoped ReBAC (`apps/web/src/server/authz/policies.ts`)
+
+- Toàn bộ quy tắc nằm trong hàm thuần `can(actor, action, resource)` (không tự query DB bên trong nên test đơn vị chạy dưới 1 ms) và hàm bọc `enforceResourceAccess()`:
+  - Trả **`404 NOT_FOUND`** nếu `!can(actor, 'read', resource)` (giấu sự tồn tại của trip riêng tư / bài nháp chống IDOR).
+  - Trả **`403 EMAIL_NOT_VERIFIED`** hoặc **`403 FORBIDDEN`** nếu user được quyền thấy tài nguyên nhưng thiếu quyền thực hiện `action`.
+- **RBAC + Scoped ReBAC**:
+  - `trip`: phân quyền theo quan hệ thành viên (`owner`: read/update/share/delete/subscribe; `editor`: read/update/leave/subscribe; `viewer`: read/leave/subscribe; `admin` hệ thống được read/subscribe).
+  - `post` & `place_content`: tích hợp **anti-self-approve** — ngay cả `moderator`/`admin` cũng bị chặn tự duyệt/xuất bản bài của chính mình (`actor.id !== content.authorId`).
+  - `role_assignment` (chỉ `admin`), `ugc_report` (`moderator`/`admin`).
+
+### 3. Admin Same-Origin BFF (`apps/admin/src/server/runtime.ts` & `requirePageAuth.ts`)
+
+- Mỗi API route trong `apps/admin` gọi `requireAdminBffAccess()`, thi hành 3 lớp tuần tự: `authorizeAdminEdgeRequest()` (kiểm tra chế độ `loopback | cloudflare-access | session-handoff`), `verifyAdminCsrfOrigin()` (**không miễn trừ Bearer**), và `gateway.verifyAdminSessionToken()` + `options.requireAdminRole`.
+- Server Components dùng `getServerAdminActor = cache(...)` (`React.cache`) để khử trùng lặp kiểm tra phiên trong cùng 1 render pass, kết hợp `enforceAdminPageAccess()` redirect về `/login` nếu `!actor`. Chi tiết bảo mật tầng DB (RLS/Role isolation) xem tại [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md).
+
+---
+
+## 11.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — PostgreSQL Row-Level Security (RLS) Defense-in-Depth** | Khi mở rộng tính năng multi-tenant cho doanh nghiệp/nhóm hoặc muốn lưới an toàn ở tầng SQL | Phải dùng `set_config(..., true)` đầu mỗi transaction; không tương thích PGlite mặc định nếu dùng role superuser | (1) Tạo DB role `app_runtime` không có `BYPASSRLS`; (2) Bật `ENABLE` + `FORCE ROW LEVEL SECURITY` trên `trips`, `stops`, `user_events`; (3) Tiêm `app.actor_id` trong `withTransaction()` |
+| **Nhánh B — Granular Permission Scopes & Admin Impersonation (`act` claim)** | Khi cần tách vai trò CSKH (`support_readonly`) khỏi `admin` toàn quyền hoặc cần hỗ trợ khách hàng trực tiếp | Tăng kích thước bảng `role_permissions` và yêu cầu UI banner + step-up nghiêm ngặt | (1) Chuyển `policyMeta.roles` sang permission string `resource:action`; (2) Bổ sung phiên impersonation có `actor_id` + `subject_id` (read-only mặc định, TTL 30m, bắt buộc nhập ticket ID vào `audit_log`) |
+| **Nhánh C — Externalized ReBAC Engine (OpenFGA / SpiceDB + OPA)** | Khi tách nhiều microservice (Billing, Booking, Social) cần chung một nguồn chân lý đồ thị chia sẻ | Thêm hop mạng gRPC (1–5 ms) và vận hành cụm SpiceDB/OPA riêng | (1) Xuất sự kiện thay đổi `trip_members` qua Transactional Outbox sang OpenFGA tuples; (2) Thay `can()` cục bộ bằng client SDK gọi OpenFGA `Check` kèm Zookie consistency token |
 
 ---
 

@@ -2,6 +2,7 @@
 title: "Authentication (xác thực) – cấp senior"
 description: "hiểu sâu cách xác minh \"người này là ai\": lưu mật khẩu, luồng đăng nhập, chống brute-force, MFA, đăng nhập mạng xã hội (OAuth2/OIDC), SSO, xác thực giữa các service và API key...."
 pubDatetime: 2026-11-19T08:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -11,9 +12,31 @@ tags:
 # Authentication (xác thực) – cấp senior
 
 **Mục đích:** hiểu sâu cách xác minh "người này là ai": lưu mật khẩu, luồng đăng nhập, chống brute-force, MFA, đăng nhập mạng xã hội (OAuth2/OIDC), SSO, xác thực giữa các service và API key. Đủ để thiết kế, review và phê duyệt code do agent viết.
-**Liên quan:** [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Web Security: Hashing/Encryption, Cookie/Session, OAuth 2.0, OpenID Connect, SAML, Rate Limiting) · [`roadmap.sh/api-design`](https://roadmap.sh/api-design) (Authentication: Session, JWT, OAuth2, OIDC, API Keys)
 
-> Ví dụ dùng TypeScript (Node) + PostgreSQL + Redis cho LearnHub (5 triệu user, 200k đồng thời giờ cao điểm). Khái niệm không phụ thuộc ngôn ngữ — Java/Spring, Go, .NET, Python đều áp dụng y hệt.
+> Ví dụ nền dùng TypeScript (Node) + PostgreSQL + Redis cho LearnHub (5 triệu user, 200k đồng thời giờ cao điểm), kèm **Case study thực chiến từ Trip-Tracker (`v0.3`)** để đối chiếu triển khai production thực tế. Khái niệm không phụ thuộc ngôn ngữ — Java/Spring, Go, .NET, Python đều áp dụng y hệt.
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Authentication (/backend: Web Security + /api-design)
+├── 1. Password Storage & Timing Safety
+│   ├── Argon2id (memoryCost/timeCost/parallelism), Pepper, Rehash-on-login
+│   └── Constant-time dummy hash + crypto.timingSafeEqual
+├── 2. Brute-Force & Credential Stuffing Defense
+│   ├── 2-Axis Rate Limit / Lockout (IP + Identifier/Account)
+│   └── Adaptive CAPTCHA (Turnstile), Real IP extraction (trust proxy)
+├── 3. Multi-Factor & Step-Up Authentication
+│   ├── TOTP (RFC 6238, AES-256-GCM secret, ±30s grace, recovery codes)
+│   └── WebAuthn/Passkeys, Pre-MFA challenge state (no session before MFA), Step-up auth_time
+├── 4. Federated Identity (OAuth 2.0 / OIDC / Enterprise SSO)
+│   ├── Authorization Code + PKCE, state/nonce, JWKS verify
+│   └── Account linking by (provider, sub) + anti-unverified-email takeover
+└── 5. Non-Human Auth (S2S & API Keys)
+    ├── mTLS / SPIFFE / HMAC-signed RPC / OAuth2 Client Credentials
+    └── Prefix + SHA-256 hashed API Keys + Scopes
+```
 
 ---
 
@@ -301,7 +324,7 @@ sequenceDiagram
     participant L as LearnHub backend
     participant P as IdP (Google)
     B->>L: GET /v1/auth/oauth/google/start?returnTo=/courses
-    L->>L: sinh state, nonce, code_verifier; code_challenge = BASE64URL(SHA256(verifier))
+    L->>L: sinh state, nonce, code_verifier, code_challenge = BASE64URL(SHA256(verifier))
     L->>L: lưu {state, nonce, verifier, returnTo} (cookie __Host- đã mã hóa hoặc Redis, TTL 10 phút)
     L-->>B: 302 tới /authorize?response_type=code&client_id&redirect_uri&scope=openid email profile&state&nonce&code_challenge&code_challenge_method=S256
     B->>P: đăng nhập, đồng ý
@@ -397,6 +420,80 @@ CREATE TABLE api_keys (
 - Lưu **hash** (SHA-256 đủ vì key entropy cao, không cần Argon2). Chỉ hiển thị một lần.
 - Có scope, hết hạn, thu hồi, `last_used_at`; rate limit theo key.
 - Chỉ nhận qua header `Authorization`, không qua query string (bị ghi vào log proxy).
+
+---
+
+## 9.1 Case study thực chiến từ Trip-Tracker (v0.3): Argon2id Dummy Hash, 2-Axis Lockout, TOTP & Google PKCE
+
+Trip-Tracker triển khai hệ thống AuthN zero-cost local-first (`PGlite` hoặc `pg` Pool) mà vẫn tuân thủ đầy đủ chuẩn OWASP nhờ 4 mảnh ghép đã kiểm chứng trong codebase:
+
+### 1. Argon2id Constant-Time & Mã hóa TOTP (`apps/web/src/server/auth/crypto.ts`)
+
+- **Argon2id (`@node-rs/argon2`)**: `ARGON2_OPTIONS` cấu hình tường minh `{ algorithm: 2, memoryCost: 19456, timeCost: 2, parallelism: 1, outputLen: 32 }` (19 MiB RAM, đúng khuyến nghị OWASP tối thiểu).
+- **Chống timing enumeration**: `getDummyPasswordHash()` tính sẵn và cache một hash Argon2id hợp lệ (`'triptracker-constant-time-dummy-password'`). Hàm `verifyPasswordConstantTime(passwordHash, plainPassword)` luôn chạy `verifyPassword` với `passwordHash ?? (await getDummyPasswordHash())`, sau đó mới trả `Boolean(passwordHash) && matched` — thời gian phản hồi đồng đều kể cả khi email không tồn tại hoặc tài khoản chỉ đăng nhập OAuth (`passwordHash === null`).
+- **TOTP (`@oslojs/otp`) & AES-256-GCM**: Secret TOTP 20 byte từ CSPRNG (`generateTotpSecretBase32()`), URI issuer `'Trip Tracker'` (30s, 6 chữ số), xác minh qua `verifyTotpCode()` với `verifyTOTPWithGracePeriod(keyBytes, 30, 6, normalized, 30)` (±30 giây lệch đồng hồ). Trước khi lưu xuống DB, secret được mã hóa qua `encryptSecret()` dùng **AES-256-GCM** (IV ngẫu nhiên 12 byte, định dạng `v1:<iv_b64url>:<tag_b64url>:<ciphertext_b64url>`, khóa lấy từ `AUTH_ENCRYPTION_KEY`).
+- **Recovery codes**: `generateRecoveryCodes(8)` tạo 8 mã `XXXX-XXXX` dùng một lần, chuẩn hóa qua `normalizeRecoveryCode()` rồi băm `sha256Hex()` trước khi lưu vào bảng `recovery_codes` (`apps/web/src/server/services/auth.ts`).
+
+### 2. Khóa chống brute-force 2 trục & Pre-MFA Gate (`apps/web/src/server/services/auth.ts` + `rate-limit.ts`)
+
+Thay vì khóa cứng toàn bộ tài khoản (dễ bị kẻ tấn công lợi dụng để DoS người dùng thật), `login` kiểm tra đồng thời **3 khóa trên 2 trục** (IP HMAC & Tài khoản) với `LOGIN_MAX_FAILURES = 5`, `LOGIN_WINDOW_MS = 15 * 60 * 1000`:
+
+1. `actorIpKey = meta.ipHmac ?? sha256Hex(meta.ipPrefix)` (IP đã qua xác thực proxy tin cậy, ẩn danh bằng HMAC-SHA256 — an toàn cho mạng CGNAT).
+2. `rateKey = buildLoginRateLimitKey(actorIpKey, input.identifier)` (`login:<sha256(ip|identifier)>`): tối đa **5 lần sai / 15 phút**.
+3. `ipRateKey = 'login_ip:' + actorIpKey`: tối đa **20 lần sai / 15 phút** (chống password spraying từ 1 IP).
+4. Sau khi truy vấn DB tìm thấy `user`, kiểm tra thêm `accountRateKey = buildLoginRateLimitKey(actorIpKey, user.id)` (**5 lần sai / 15 phút** — chống đổi qua lại giữa email và username). Khi đăng nhập thành công, hệ thống xóa bộ đếm `rateKey` và `accountRateKey`.
+
+**Cổng Pre-MFA (`mfa_challenge`):** Khi user đã bật TOTP, bước mật khẩu **không tạo session** (`sessions`), mà chèn một bản ghi `auth_tokens` với `type: 'mfa_challenge'` (`MFA_CHALLENGE_TTL_MS = 5 * 60 * 1000`). Chỉ sau khi `/api/auth/login/2fa` xác minh thành công TOTP hoặc recovery code, session mới được cấp.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as "POST /api/auth/login (guard.ts)"
+    participant S as "services/auth.ts + rate-limit"
+    participant K as "crypto.ts (Argon2id + @oslojs/otp)"
+    participant DB as "PostgreSQL / PGlite"
+
+    C->>R: "{ identifier, password }"
+    R->>S: "check login:<sha256(ip|id)> (5/15m) & login_ip:<ipHmac> (20/15m)"
+    S->>DB: "SELECT user WHERE email/username"
+    S->>S: "check login:<sha256(ip|userId)> (5/15m)"
+    S->>K: "verifyPasswordConstantTime(user?.passwordHash, password)"
+    alt "Sai mật khẩu hoặc không tìm thấy user"
+        S->>S: "recordFailure(rateKey, accountRateKey, ipRateKey)"
+        S-->>C: "401 INVALID_CREDENTIALS (constant-time)"
+    else "Đúng mật khẩu và có totpSecretEnc"
+        S->>DB: "INSERT auth_tokens (type='mfa_challenge', TTL=5m)"
+        S-->>C: "200 { requiresMfa: true, challengeToken } (NO session yet)"
+        C->>R: "POST /api/auth/login/2fa { challengeToken, code }"
+        R->>K: "decryptSecret() -> verifyTotpCode() (±30s)"
+        K-->>S: "valid"
+        S->>DB: "INSERT sessions (SHA-256 id)"
+        S-->>C: "200 + Set-Cookie __Host-trip_session"
+    else "Đúng mật khẩu, chưa bật MFA"
+        S->>DB: "reset(rateKey, accountRateKey) + INSERT sessions"
+        S-->>C: "200 + Set-Cookie __Host-trip_session"
+    end
+```
+
+### 3. Google OAuth2 / OIDC PKCE & Chống chiếm tài khoản (`apps/web/src/server/auth/google.ts`)
+
+- Sử dụng thư viện **`arctic`** (`Google`, `generateState()`, `generateCodeVerifier()`, `decodeIdToken()`) với scope `['openid', 'profile', 'email']` và PKCE `S256`.
+- `state`, `codeVerifier` và `next` được lưu vào cookie riêng (`trip_oauth_state`, `trip_oauth_verifier`, `trip_oauth_next`, `maxAge = 600` giây) và xóa ngay trong `apps/web/src/app/api/auth/google/callback/route.ts` (kèm `sanitizeNextPath` chống Open Redirect).
+- Trong `authenticateWithGoogle()` (`services/auth.ts`): từ chối nếu `!profile.emailVerified` (`400 OAUTH_FAILED`); ưu tiên tìm theo `(provider='google', providerUserId)` trong `oauth_accounts`; nếu email trùng với một user có sẵn nhưng chưa xác minh email, hệ thống **chặn tự động liên kết** bằng `409 OAUTH_UNVERIFIED_LINK_BLOCKED`.
+
+### 4. Ghi chú Ground-Truth về Cloudflare Turnstile
+
+> **Lưu ý triển khai thực tế (`v0.3`):** Hàm `defaultVerifyTurnstile()` (`POST https://challenges.cloudflare.com/turnstile/v0/siteverify`, timeout 3s qua `AbortController`) đã được cài đặt tại `apps/web/src/server/services/feedback.ts` (`FeedbackService.createTicket`) cùng CSP allowlist `https://challenges.cloudflare.com` trong `apps/web/src/server/auth/headers.ts` và biến môi trường `NEXT_PUBLIC_TURNSTILE_SITE_KEY`/`TURNSTILE_SECRET_KEY` trong `packages/shared/src/env.ts`. Tuy nhiên, tại mốc `v0.3`, Turnstile **chưa được gắn vào `/api/auth/login` hay `/api/auth/register`** (`services/auth.ts`). Đây là hạng mục nâng cấp ưu tiên ở Nhánh A bên dưới.
+
+---
+
+## 9.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Near-Term Scale & Adaptive Bot Defense** | Khi traffic login/register có dấu hiệu credential stuffing hoặc chạy multi-pod Web | Thêm độ trễ ~50–150 ms khi gọi Cloudflare `siteverify` và phụ thuộc Redis/Valkey | (1) Gắn `verifyTurnstile` (đã có ở `feedback.ts`) vào `services/auth.ts` dưới dạng adaptive challenge sau 3 lần sai; (2) Chuyển bộ đếm `login:*` / `login_ip:*` sang Redis/Valkey Lua script; (3) Thêm HIBP k-anonymity check lúc đăng ký/đổi mật khẩu |
+| **Nhánh B — Phishing-Resistant Auth (Passkeys + Step-up `auth_time`)** | Khi người dùng Mobile/Web yêu cầu đăng nhập không mật khẩu hoặc thao tác nhạy cảm tăng | Phải quản lý đa thiết bị WebAuthn (`webauthn_credentials`), phức tạp UX khôi phục thiết bị | (1) Thêm bảng `webauthn_credentials` và `@simplewebauthn/server`; (2) Lưu `auth_time` trong bảng `sessions` để ép re-auth (`401 REAUTH_REQUIRED`) khi `now - auth_time > 10m` trước thao tác tắt TOTP/đổi mật khẩu/xóa tài khoản |
+| **Nhánh C — Enterprise Federated SSO (OIDC/SAML + SCIM)** | Khi mở rộng sang khách hàng B2B (công ty du lịch, trường học) yêu cầu SSO riêng | Tăng độ phức tạp mapping tenant → IdP và xử lý XML signature (SAML) | (1) Thêm bảng `tenant_idp_configs` (domain → OIDC/SAML); (2) Triển khai JIT provisioning ở role thấp nhất (`viewer`); (3) Tích hợp SCIM 2.0 để tự động thu hồi quyền khi nhân sự nghỉ việc |
 
 ---
 

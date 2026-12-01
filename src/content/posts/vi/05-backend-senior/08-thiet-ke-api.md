@@ -13,7 +13,7 @@ tags:
 **Mục đích:** thiết kế API dễ dùng, an toàn khi retry, tương thích ngược khi phát triển, và review được API do agent viết.
 Ví dụ: **LearnHub**. Minh họa bằng HTTP/JSON và TypeScript (Express/NestJS); nguyên tắc áp dụng cho mọi framework.
 
-**Liên quan:** [01-authentication.md](01-authentication.md) · [03-phan-quyen.md](03-phan-quyen.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [01-authentication.md](01-authentication.md) · [03-phan-quyen.md](03-phan-quyen.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [14-realtime-testing-va-kien-truc-thuc-chien.md](14-realtime-testing-va-kien-truc-thuc-chien.md) · [../06-database-chuyen-sau/02-index-query-tuning.md](../06-database-chuyen-sau/02-index-query-tuning.md)
 
 ---
 
@@ -242,7 +242,64 @@ LearnHub: REST cho client web/mobile và đối tác; gRPC (hoặc REST nội b�
 
 Đây là điểm phê duyệt rất hiệu quả khi làm với agent: duyệt file OpenAPI ngắn gọn thay vì hàng nghìn dòng code.
 
-## 15. Lỗi agent AI hay mắc
+## 15. Ví dụ thực chiến từ Trip-Tracker (137 Web + 22 Admin Routes)
+
+Trong **Trip-Tracker (`v0.3`)**, API bề mặt gồm **137 `route.ts`** tại `apps/web/src/app/api/` và **22 `route.ts`** tại `apps/admin/src/app/api/`. Thay vì dùng Express/NestJS, các hợp đồng HTTP được chuẩn hóa qua 5 cơ chế cốt lõi:
+
+1. **Streaming Body Cap `256 KiB` chống JSON Bomb (`apps/web/src/server/auth/http.ts`)**:
+   - `readJsonBody()` kiểm tra `Content-Length`, sau đó đọc từng chunk qua `request.body.getReader()`. Nếu tổng byte vượt `DEFAULT_MAX_JSON_BYTES = 256 * 1024`, hàm gọi `await reader.cancel()` ngay lập tức và ném `AuthError('PAYLOAD_TOO_LARGE', 413, ...)` thay vì chờ nạp hết payload vào V8 heap rồi mới từ chối.
+2. **Custom Error Envelope vs RFC 9457 (`http.ts`)**:
+   - RFC 9457 chuẩn hóa `application/problem+json` (`type`, `title`, `status`, `detail`, `instance`).
+   - Trip-Tracker chọn **custom JSON envelope** gọn cho SPA/Mobile qua `handleAuthRouteError()`: `{ error: { code, message, details?, fields? } }` (mapping `AuthError`, `ZodError` → `400` kèm `fields`, hoặc `500 INTERNAL_ERROR`), đồng thời gắn `Retry-After` khi có `retryAfterSeconds`. Dù dùng RFC 9457 hay custom envelope, **bất biến giữ nguyên**: mã `code` ổn định cho client rẽ nhánh và không lộ stack trace hay câu SQL.
+3. **HMAC-SHA256 Signed Keyset Cursor (`apps/web/src/server/services/library.ts`)**:
+   - `listPlacesPage()` chống cào dữ liệu (scraping) và lỗi `OFFSET` sâu bằng con trỏ `PlacesKeysetCursor` (`{ v: 1, hot, area, name, id, depth, fh }`) ký HMAC-SHA256 (`timingSafeEqual`).
+   - `fh` (`buildFilterHash`) khóa cứng tham số lọc/tìm kiếm (`sha256Hex.slice(0, 16)`); đổi filter mà dùng lại cursor cũ → `400`.
+   - `ANONYMOUS_PLACES_MAX_DEPTH = 240`: người dùng chưa đăng nhập phân trang tới độ sâu `>= 240` bị chặn với `403`, còn truy vấn SQL dùng tuple comparison `(${places.area}, ${places.name}, ${places.id}) > (...)` với `limit(effectiveLimit + 1)`.
+4. **Optimistic Locking qua `stops.version` (`apps/web/src/server/services/trips.ts`)**:
+   - Khi hai thành viên cùng sửa một điểm dừng trong lịch trình, `updateStop()` cập nhật có điều kiện `WHERE id = ... AND trip_id = ... AND version = input.version`, tăng `version: input.version + 1`. Nếu `updated[0]` rỗng, service đọc lại bản ghi mới nhất và trả `409 CONFLICT` kèm `{ latestStop }` để client đồng bộ lại giao diện thay vì âm thầm ghi đè (Lost Update).
+5. **Dual-Driver `AdminDataGateway` & HMAC Internal RPC (`packages/server-core/src/`)**:
+   - `admin-gateway.ts` định nghĩa contract **16 phương thức** chung (`AdminGatewayDriver = 'postgres' | 'pglite-rpc'`).
+   - Trong ngữ cảnh **REST vs GraphQL vs gRPC** (mục 13), vì cả `apps/web` và `apps/admin` nằm chung monorepo TypeScript, Trip-Tracker giữ REST/JSON cho public & mobile và chọn **HMAC Internal RPC** (`InternalRpcAdminGateway`) cho chế độ dev `PGlite` thay vì dựng thêm GraphQL hoặc gRPC/Protobuf riêng.
+   - `hmac-rpc.ts` ký chuỗi chuẩn `METHOD\nPATH\nTIMESTAMP\nNONCE\nACTOR_ID\nACTOR_ROLE\nBODY_SHA256` qua các header `x-admin-{timestamp,nonce,signature,actor-id,actor-role}`, kiểm tra lệch giờ `DEFAULT_HMAC_MAX_SKEW_MS = 60_000`, chống phát lại bằng `createNonceReplayStore(120_000, 20_000)`, chặn mọi `EXTERNAL_PROXY_HEADERS` (`cf-connecting-ip`, `x-forwarded-for`, ...) với `403 EXTERNAL_INGRESS_FORBIDDEN`, và `internal-admin-rpc.ts` khóa cứng `404` khi chạy `NODE_ENV === 'production'` hoặc `DATABASE_DRIVER === 'postgres'`.
+
+```mermaid
+flowchart LR
+    WebClient["Web / Mobile Client"] -->|"REST JSON + Zod + 256KiB Cap"| WebAPI["apps/web (/api/** 137 routes)"]
+    AdminUI["Admin Browser"] -->|"Same-Origin BFF (22 routes)"| AdminBFF["apps/admin (:3100)"]
+    AdminBFF --> GW{"AdminDataGateway (16 methods)"}
+    GW -->|"Driver: postgres (Prod)"| PG["PostgresAdminGateway -> PG16"]
+    GW -->|"Driver: pglite-rpc (Dev)"| RPC["InternalRpcAdminGateway (HMAC-SHA256 + Nonce Replay)"]
+    RPC -->|"POST /api/internal/admin/:op (Block External Proxy Headers)"| WebAPI
+    WebAPI --> PGlite["PGlite WASM"]
+```
+
+## 16. Cây tri thức Thiết kế API & Đối chiếu roadmap.sh
+
+```text
+API Design & Contracts Knowledge Tree (roadmap.sh/api-design)
+├── Resource & Transport Semantics
+│   ├── REST Nouns, HTTP Methods (Safe/Idempotent), Status Codes (409/412/413/422/429)
+│   └── REST vs GraphQL (BFF, N+1 DataLoader) vs gRPC (Protobuf, Internal Mesh)
+├── Input, Output & Concurrency Contracts
+│   ├── Boundary Validation (Zod strict) + Streaming Body Cap (256KiB 413)
+│   ├── Unified Error Format (RFC 9457 Problem Details vs Custom Code Envelope)
+│   ├── Signed Keyset Pagination (HMAC cursor, filterHash, depth cap)
+│   └── Idempotency-Key & Optimistic Concurrency (ETag/If-Match, stops.version)
+└── Inter-Service & Security Boundaries
+    ├── OpenAPI 3.1 Contract-First, Versioning & Sunset Deprecation
+    └── Dual-Driver Gateway & Signed Webhooks (HMAC-SHA256 + Timestamp + Nonce Replay)
+```
+
+- Đối chiếu **`roadmap.sh/api-design` & `/backend` (APIs)**: Bao phủ toàn diện REST, HTTP Semantics, RFC 9457, Pagination, Rate Limiting, Idempotency, ETag, Webhooks, OpenAPI, BFF và so sánh REST/GraphQL/gRPC.
+- Đối chiếu **`roadmap.sh/graphql`**: Dùng mục 13 và bảng so sánh để nhận diện khi nào GraphQL/DataLoader đáng giá (đa dạng client cần field selection linh hoạt) và khi nào REST + Zod/HMAC RPC đơn giản hơn.
+
+## 17. Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+1. **Nhánh A — Contract-First OpenAPI 3.1 & `Idempotency-Key` Middleware:** Sinh đặc tả OpenAPI 3.1 tự động từ Zod schema tại `apps/web`, bật Spectral + `oasdiff` trên CI để chặn breaking change cho `apps/mobile`, và bổ sung bảng `idempotency_keys` chung cho các thao tác tạo chuyến đi/upload quan trọng.
+2. **Nhánh B — Dedicated BFF / GraphQL Federation hoặc gRPC Internal Mesh:** Khi tách thêm nhiều microservice đa ngôn ngữ (Python AI, Go routing) hoặc mobile cần gom nhiều màn hình trong 1 round-trip, chuyển giao tiếp nội bộ sang gRPC/Protobuf (thay HMAC HTTP RPC) hoặc dựng BFF/GraphQL lớp ngoài.
+3. **Nhánh C — Edge API Gateway & Outbound Webhook Platform:** Đẩy rate-limiting/version routing lên API Gateway chuyên dụng và xây hệ thống Outbound Webhook ký HMAC + hàng đợi retry/DLQ cho đối tác du lịch bên ngoài.
+
+## 18. Lỗi agent AI hay mắc
 
 1. Endpoint nhận `userId` từ body/query thay vì lấy từ token → IDOR.
 2. Không chặn trường lạ → mass assignment (`role`, `authorId`, `status`).
@@ -261,9 +318,11 @@ LearnHub: REST cho client web/mobile và đối tác; gRPC (hoặc REST nội b�
 - [ ] Danh tính người gọi lấy từ token, không từ input; có test gọi tài nguyên của người khác → 403/404.
 - [ ] Validate bằng schema, chặn trường lạ, giới hạn kích thước; quy tắc nghiệp vụ ở service.
 - [ ] Response dùng DTO tường minh, không lộ trường nội bộ/nhạy cảm.
-- [ ] Mã trạng thái đúng ngữ nghĩa; lỗi theo `application/problem+json` có `code` ổn định và `traceId`; không lộ chi tiết nội bộ.
-- [ ] Danh sách có phân trang (cursor cho dữ liệu lớn), `limit` tối đa, lọc/sắp xếp theo allowlist có index.
-- [ ] Thao tác tạo có hậu quả hỗ trợ `Idempotency-Key`; sửa cộng tác dùng `If-Match`/ETag.
+- [ ] Mã trạng thái đúng ngữ nghĩa; lỗi theo `application/problem+json` (hoặc custom envelope `{ error: { code, message } }` nhất quán toàn dự án) có `code` ổn định và `traceId`/`requestId`; không lộ chi tiết nội bộ.
+- [ ] Giới hạn payload đọc theo stream (`readJsonBody` 256 KiB → `413` + `reader.cancel()`) để không nạp JSON bomb vào RAM.
+- [ ] Danh sách có phân trang (HMAC signed keyset cursor cho dữ liệu lớn + depth cap với anonymous), `limit` tối đa, lọc/sắp xếp theo allowlist có index.
+- [ ] Thao tác tạo có hậu quả hỗ trợ `Idempotency-Key`; sửa cộng tác dùng `If-Match`/ETag hoặc optimistic lock `version` trả `409` kèm bản mới nhất.
+- [ ] RPC nội bộ hoặc Dual-Driver gateway ký HMAC-SHA256 + timestamp skew + nonce replay store, chặn header proxy ngoài (`403`), và khóa cứng route nội bộ trên production nếu không dùng.
 - [ ] Rate limit cho endpoint nhạy cảm, trả 429 + `Retry-After`; chính sách fail-open/closed được ghi rõ.
 - [ ] Thao tác dài trả 202 + tài nguyên trạng thái; không giữ request mở lâu.
 - [ ] Webhook ký HMAC + timestamp, gửi qua hàng đợi có retry, có id sự kiện để khử trùng.

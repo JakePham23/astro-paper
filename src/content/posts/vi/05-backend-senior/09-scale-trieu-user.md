@@ -12,7 +12,7 @@ tags:
 
 **Mục đích:** biết cách ước lượng tải, biết hệ thống cần scale bước nào và **khi nào** (dựa trên tín hiệu đo được, không theo cảm tính), nắm các kỹ thuật cache, rate limit, backpressure, và chọn kiến trúc monolith/microservices đúng lúc.
 **Phạm vi công nghệ:** ví dụ dùng TypeScript/Node, PostgreSQL, Redis, nhưng nguyên lý áp dụng cho mọi stack (Java/Spring, Go, .NET, Python…).
-**Liên quan:** [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [14-realtime-testing-va-kien-truc-thuc-chien.md](14-realtime-testing-va-kien-truc-thuc-chien.md) · [../06-database-chuyen-sau/04-replication-ha.md](../06-database-chuyen-sau/04-replication-ha.md) · [../06-database-chuyen-sau/09-redis-chuyen-sau.md](../06-database-chuyen-sau/09-redis-chuyen-sau.md) · [../07-he-thong-server/05-kubernetes.md](../07-he-thong-server/05-kubernetes.md)
 
 ---
 
@@ -321,7 +321,69 @@ Khi tải vượt khả năng, có ba lựa chọn: chậm cho tất cả (tệ 
 
 ---
 
-## 10. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
+## 10. Ví dụ thực chiến từ Trip-Tracker: Từ `$0 Local-First` tới `50k+ CCU`
+
+Trip-Tracker minh họa rất rõ triết lý **"đơn giản nhất mà đủ, scale theo tín hiệu đo được"** (`ADR-001` zero-cost local-first → `50k+ CCU` target):
+
+### 10.1 Lộ trình driver & trạng thái thực tế trong code (`packages/shared/src/env.ts`)
+
+| Thành phần | Baseline `$0 Local-First` (Active) | Mục tiêu `50k+ CCU` | Trạng thái code hiện tại (Ground-Truth) |
+|---|---|---|---|
+| **Database** | `PGlite` WASM nhúng trong process | PostgreSQL 16 + `PgBouncer` + `getReadDb()` (`DATABASE_READ_URL`) | **Active** (`db/index.ts` hỗ trợ cả `pglite` và `postgres` + `readDb`) |
+| **Media Storage** | `LocalDiskStorage` (`<2-hex>/<uuid>.<ext>`, `SAFE_KEY_PATTERN`) | Object Storage (`S3` / Cloudflare R2 + CDN) | **`LocalDiskStorage` active**; `env.ts` có enum `'s3'` nhưng **`S3MediaStorage` chưa được triển khai** trong `storage/index.ts` |
+| **Rate Limit Store** | L1 `MemoryRateLimitStore` (`50_000` LRU trong `guard.ts`), L2 `PostgresAtomicRateLimitStore` (`INSERT ... ON CONFLICT DO UPDATE` trong `auth/rate-limit.ts`) | Valkey / Redis Lua Token Bucket dùng chung đa pod | **`Memory` & `Postgres` active**; `env.ts` có enum `'redis'` nhưng **`RedisRateLimitStore` chưa được triển khai** trong `rate-limit-store.ts` |
+
+> **Lưu ý cho kỹ sư và AI agent:** Không cấu hình `STORAGE_DRIVER=s3` hoặc `RATE_LIMIT_DRIVER=redis` trên production trước khi tự viết và kiểm thử implementation thật cho `S3MediaStorage` và `RedisRateLimitStore`.
+
+### 10.2 Backpressure, Bounded Concurrency & Connection Caps
+
+1. **Bảo vệ Native/WASM RAM bằng `Semaphore` (`apps/web/src/server/media/concurrency.ts`)**:
+   - `sharpProcessSemaphore`: `maxConcurrency = 2`, `maxQueue = 8`, `acquireTimeoutMs = 10_000`, `retryAfterSeconds = 5`.
+   - `ogRenderSemaphore`: `maxConcurrency = 2`, `maxQueue = 4`, `acquireTimeoutMs = 5_000`, `retryAfterSeconds = 5`.
+   - Khi hàng đợi đầy hoặc quá timeout, `Semaphore` ném `AuthError('SERVICE_UNAVAILABLE', 503)` kèm header `Retry-After: 5` (load shedding fail-fast tránh sập OOM toàn container).
+2. **Giới hạn kết nối SSE trong `RealtimeHub` (`apps/web/src/server/realtime/hub.ts`)**:
+   - Chặn phình socket trên mỗi instance bằng các trần cứng: `maxTotalConnections = 4000`, `maxConnectionsPerIp = 15`, `maxConnectionsPerUser = 10`, `maxConnectionsPerShareToken = 200`, `maxTrackedChannels = 2000`, `maxTrackedActors = 5000`, `idleChannelTtlMs = 5 phút`.
+3. **Modular Monolith (`packages/*` + `apps/*`)**:
+   - Ranh giới module được ép ngay ở cấu trúc workspace và ESLint: `packages/shared` (tách `./seed` riêng để không kéo 482+ địa điểm vào client bundle), `packages/server-core`, `packages/ui`, kết hợp 3 ứng dụng triển khai độc lập logic (`apps/web`, `apps/admin`, `apps/worker`).
+
+```mermaid
+flowchart TB
+    Edge["Cloudflare Edge + Caddyfile"] --> WebPod["apps/web (:3000) - Stateless trừ RealtimeHub/L1"]
+    WebPod --> Guard["guard.ts: L1 MemoryRateLimitStore (50k LRU)"]
+    WebPod --> Sem["Semaphore: sharp (2/8) & OG (2/4) -> 503 Retry-After"]
+    WebPod --> Hub["RealtimeHub: max 4000 SSE / 15 IP / 10 User"]
+    WebPod --> DBWrite["Primary PG16 (or PGlite $0) + PostgresAtomicRateLimitStore"]
+    WebPod -->|"getReadDb()"| DBRead["Read Replica (DATABASE_READ_URL)"]
+    WebPod --> Storage["LocalDiskStorage (S3MediaStorage = future)"]
+    Worker["apps/worker (pg-boss)"] -->|"x-worker-secret"| WebPod
+```
+
+## 11. Cây tri thức Scale & Đối chiếu roadmap.sh
+
+```text
+Scalability & Architecture Knowledge Tree
+├── Capacity & Back-of-the-Envelope (roadmap.sh/system-design)
+│   ├── Read/Write Ratio, QPS, Storage, Bandwidth & Latency Tiers
+│   └── 8-Step Scaling Ladder & Measurable Trigger Thresholds
+├── Caching, Pool & Concurrency Protection (/redis, /postgresql-dba)
+│   ├── Multi-layer Cache, Cache-Aside, Stampede (Jitter/Singleflight), Hot Key
+│   ├── Connection Pooling (pg.Pool / PgBouncer) & Read-Your-Writes
+│   └── Distributed Rate Limit, Bounded Semaphores & Load Shedding (503/429)
+└── System Structure & Operations (/software-architect, /kubernetes)
+    ├── Monolith vs Modular Monolith vs Microservices
+    └── Twelve-Factor App & Config/Migration Discipline
+```
+
+- Đối chiếu **`roadmap.sh/system-design`, `/redis`, `/backend` (Caching, Scaling Databases, Architectural Patterns)**: Bao phủ ước lượng tải, read replicas, cache invalidation/stampede, rate limiting phân tán và load leveling.
+- Đối chiếu **`roadmap.sh/software-architect` & `/kubernetes`**: Đặt ranh giới Modular Monolith (`packages/*`) làm mặc định trước khi tách microservice hoặc chuyển từ Docker Compose sang Kubernetes HPA.
+
+## 12. Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+1. **Nhánh A — Multi-Replica Web + Valkey HA + PgBouncer:** Triển khai thật `RedisRateLimitStore` (Lua token bucket trên Valkey/Redis) để thay L1 RAM giữa nhiều replica `apps/web`, bật `PgBouncer` transaction pooling trước PG16 và dùng `getReadDb()` cho truy vấn khám phá công khai.
+2. **Nhánh B — Offload Media & SSE Gateway:** Triển khai thật `S3MediaStorage` (Cloudflare R2/S3 + `307` presigned CDN) để xóa bỏ phụ thuộc đĩa cục bộ `LocalDiskStorage`, đồng thời tách kết nối SSE dài sang Edge Gateway thay vì giữ trong `RealtimeHub` của Next.js.
+3. **Nhánh C — Time-Partitioning & Multi-Region Kubernetes:** Partition bảng tăng trưởng nhanh (`web_analytics_events`, `audit_log`) theo tháng/ngày (chi tiết tại [../06-database-chuyen-sau/06-partition-sharding.md](../06-database-chuyen-sau/06-partition-sharding.md)) và nâng cấp sang Kubernetes HPA + Read Replicas đa vùng (xem [../07-he-thong-server/05-kubernetes.md](../07-he-thong-server/05-kubernetes.md)).
+
+## 13. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
 
 - Đề xuất Kafka + microservices + sharding cho hệ thống vài trăm rps.
 - Cache mà **không có TTL** hoặc không invalidation khi ghi; cập nhật cache trước khi commit DB.
@@ -341,9 +403,10 @@ Khi tải vượt khả năng, có ba lựa chọn: chậm cho tất cả (tệ 
 - [ ] Cache: có TTL + jitter, invalidation sau commit, key có version, có chống stampede cho key hot, có negative cache nếu cần; Redis cache tách khỏi Redis lưu dữ liệu bền.
 - [ ] Đọc từ replica có xử lý read-your-writes và theo dõi lag.
 - [ ] Rate limit ở tầng phân tán (Redis, atomic), có giới hạn theo IP/user/endpoint, trả 429 + Retry-After, quyết định fail-open/closed được ghi rõ.
-- [ ] Mọi hàng đợi/buffer có giới hạn; có chiến lược load shedding cho quá tải.
+- [ ] Mọi hàng đợi/buffer và tác vụ nặng CPU/native RAM (`sharp`, OG render, PDF/ZIP) có giới hạn (`Semaphore`, connection cap) và load shedding trả `503 + Retry-After`.
+- [ ] Kiểm chứng driver đang hoạt động thật trong factory (`storage/index.ts`, `rate-limit-store.ts`) chứ không chỉ nhìn enum trong env schema (`'s3'`, `'redis'`).
 - [ ] Tổng kết nối DB tối đa (max pod × pool) < giới hạn DB; có pooler.
 - [ ] Phân trang keyset, không N+1, không trả danh sách không giới hạn.
 - [ ] Sự kiện đỉnh biết trước (kỳ thi) có kế hoạch scale trước và test tải tương ứng.
 - [ ] Kiến trúc chọn monolith/modular monolith trừ khi có lý do tổ chức/kỹ thuật cụ thể cho microservices.
-- [ ] Config/secret qua môi trường; migration chạy một lần như job riêng.
+- [ ] Config/secret qua môi trường; migration chạy một lần như job riêng (hoặc giữ `pg_advisory_lock`).

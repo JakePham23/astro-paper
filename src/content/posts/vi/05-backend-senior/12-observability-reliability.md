@@ -12,7 +12,7 @@ tags:
 
 **Mục đích:** biết hệ thống đang làm gì (log, metric, trace), đặt mục tiêu độ tin cậy đo được (SLI/SLO/error budget), cảnh báo đúng, và áp dụng các kỹ thuật chịu lỗi (timeout, retry, circuit breaker, bulkhead, degrade), vận hành an toàn (health check, shutdown, deploy, feature flag), xử lý sự cố, DR và chaos testing.
 **Phạm vi công nghệ:** ví dụ TypeScript/Node, OpenTelemetry, Prometheus/Grafana; nguyên lý áp dụng cho mọi stack.
-**Liên quan:** [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-request-lifecycle-tu-trinh-duyet-den-db.md](00-request-lifecycle-tu-trinh-duyet-den-db.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [14-realtime-testing-va-kien-truc-thuc-chien.md](14-realtime-testing-va-kien-truc-thuc-chien.md) · [../07-he-thong-server/08-xu-ly-su-co-production.md](../07-he-thong-server/08-xu-ly-su-co-production.md)
 
 ---
 
@@ -333,7 +333,63 @@ Công cụ: Chaos Mesh, LitmusChaos, AWS FIS, Toxiproxy (giả lập mạng xấ
 
 ---
 
-## 13. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
+## 13. Ví dụ thực chiến từ Trip-Tracker: Pino Redaction, `RouteService` Circuit Breaker & Health Probes
+
+1. **Structured Logging & Redaction (`apps/web/src/server/logger.ts`, `packages/shared/src/env.ts`)**:
+   - `createStructuredLogger()` dùng `pino` với `isoTime`, gắn `service`/`env`, và tự động che **`29` đường dẫn nhạy cảm** qua `LOG_REDACT_PATHS` (`password`, `passwordHash`, `token`, `accessToken`, `refreshToken`, `sessionToken`, `lookupToken`, `turnstileToken`, `secret`, `totpSecret`, `authorization`, `cookie`, `set-cookie`, `x-feedback-lookup-token`, cùng dạng lồng `*.<field>` → `[Redacted]`).
+   - `guard.ts` chuẩn hóa `X-Request-Id` qua `resolveSafeRequestId()` (chỉ nhận UUID v1–8 hợp lệ, chống log injection).
+2. **`RouteService`: Singleflight + 3-State Circuit Breaker + Haversine Fallback (`apps/web/src/server/routing/`)**:
+   - `RouteService` (`service.ts`) tra cache theo lô từ bảng `route_legs` (`or(...pairPredicates)`), gom các request trùng cặp tọa độ đang bay qua map `inflight` (**singleflight** chống stampede lên OSRM/OpenRouteService).
+   - Bọc gọi external bằng **Circuit Breaker 3 trạng thái** (`closed` → `open` → `half_open`, mặc định `failureThreshold = 5`, `cooldownMs = 30_000`, `totalBudgetMs = 6_000`).
+   - Khi mạch mở hoặc hết budget, `buildFallbackLeg()` (`provider.ts`) tính đường chim bay **Haversine** (đi bộ `1.25 m/s`, lái xe `8.33 m/s`) để UI không vỡ, và **không lưu** kết quả fallback này vào `route_legs`.
+3. **Tách biệt Health vs Liveness & Smoke Probes (`health.ts`, `scripts/cd-deploy.sh`)**:
+   - `/api/health` (`evaluateHealth()`): kiểm tra DB qua `checkDatabaseHealth()` với cache TTL **5 giây** (`HEALTH_CACHE_TTL_MS = 5_000`), trả `200` `{ status: 'ok', db: 'ok' }` hoặc `503` `{ status: 'degraded', db: 'error' }` mà không rò rỉ thông báo lỗi DB gốc.
+   - `/api/health/live`: dùng `withPublicRoute({ policy: 'health.live', csrf: false, skipDb: true })`, **không bao giờ chạm DB** (đúng chuẩn Liveness Probe).
+   - `apps/admin/src/app/api/health/route.ts`: kiểm tra `validateAdminStartupSecurity(readAdminSecurityEnv())` (`200` hoặc `503 SECURITY_CONFIG_INVALID`).
+   - `scripts/cd-deploy.sh`: sau khi deploy, kiểm tra `200` ở `/api/health` (`app` + `admin`) và bắn probe bảo mật xác nhận `/api/internal/admin/ping` bị chặn (`403`/`404`).
+   - **Lưu ý thực trạng (Ground-Truth):** Trip-Tracker hiện tại **chưa có** endpoint `/api/internal/metrics` (thu thập RED/USE Prometheus nằm ở lộ trình nâng cấp tiếp theo).
+
+```mermaid
+flowchart TD
+    Req["Request tinh lo trinh"] --> Cache{"Co trong bang route_legs?"}
+    Cache -->|"Hit"| Out["Tra RouteLeg da luu"]
+    Cache -->|"Miss"| SF["Singleflight inflight Map"]
+    SF --> CB{"Circuit Breaker State"}
+    CB -->|"Open (cooldown 30s)"| FB["Haversine Fallback (khong luu DB)"]
+    CB -->|"Closed / Half-Open (budget 6s)"| Ext["OSRM (8s, 1 retry) or ORS"]
+    Ext -->|"Thanh cong"| Save["Luu route_legs -> Reset fail=0"]
+    Ext -->|"Loi (>= 5 lan -> Open)"| FB
+
+    Probe1["GET /api/health/live (skipDb: true)"] --> Live["200 OK (Event Loop song)"]
+    Probe2["GET /api/health (5s DB cache)"] --> DBCheck["200 ok / 503 degraded"]
+```
+
+## 14. Cây tri thức Observability & Đối chiếu roadmap.sh
+
+```text
+Observability & Reliability Knowledge Tree
+├── Telemetry 3 Pillars (roadmap.sh/devops & /backend)
+│   ├── Structured Logs (pino, LOG_REDACT_PATHS 29 fields, X-Request-Id)
+│   ├── Metrics (RED, USE, Google 4 Golden Signals, Low Cardinality)
+│   └── Distributed Tracing (OpenTelemetry W3C traceparent, Tail Sampling)
+├── Reliability Engineering (roadmap.sh/system-design)
+│   ├── SLI, SLO, Error Budgets & Burn-Rate Alerting
+│   ├── Cascading Timeouts, Backoff+Jitter, Singleflight & Circuit Breaker
+│   └── Health vs Liveness Probes, Graceful Shutdown (SIGTERM) & Safe Deploys
+└── Incident Ops, DR & Chaos
+    ├── Blameless Postmortem (MTTD/MTTR) & 5-Min Runbooks
+    └── RPO/RTO, PITR Restore Drills & Controlled Chaos (k6/Toxiproxy)
+```
+
+- Đối chiếu **`roadmap.sh/devops` & `/system-design`**: Bao phủ đầy đủ logging, monitoring/alerting, health endpoints, circuit breaker/bulkhead/graceful degradation, deployment strategies và DR.
+
+## 15. Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+1. **Nhánh A — OpenTelemetry SDK + Prometheus `/metrics` + Loki:** Gắn `@opentelemetry/sdk-node`, bổ sung endpoint `/metrics` nội bộ xuất histogram RED/USE (`pg.Pool` saturation, `RealtimeHub` active SSE, `Semaphore` queue depth) kết nối Prometheus + Grafana + Loki.
+2. **Nhánh B — Burn-Rate Alerting & `k6` Chaos Gates:** Tự động hóa cảnh báo đốt Error Budget (14.4×/1h, 6×/6h) kèm link runbook, và đưa bài test tải `k6` (giả lập OSRM chậm hoặc PG failover) vào staging gate trước release lớn.
+3. **Nhánh C — Multi-AZ WAL-G / `pg_backrest` PITR & Automated Restore Drills:** Tích hợp archive WAL liên tục sang object storage bất biến (WORM) và chạy script kiểm chứng restore tự động hàng quý để bảo đảm RPO/RTO đo được.
+
+## 16. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
 
 - `console.log` chuỗi tự do, không cấu trúc, không `requestId`; log toàn bộ request/response.
 - `catch (e) { console.log(e) }` rồi tiếp tục — lỗi bị nuốt, không metric, không cảnh báo.
@@ -348,15 +404,15 @@ Công cụ: Chaos Mesh, LitmusChaos, AWS FIS, Toxiproxy (giả lập mạng xấ
 
 ## Checklist review
 
-- [ ] Log JSON có cấu trúc, có `requestId`/`traceId`, mức log hợp lý, redact dữ liệu nhạy cảm, ghi stdout.
-- [ ] Metric RED cho endpoint mới, USE cho tài nguyên mới (pool, queue); label có cardinality thấp; có metric nghiệp vụ cho luồng quan trọng.
+- [ ] Log JSON có cấu trúc, có `requestId` chuẩn hóa (`resolveSafeRequestId`)/`traceId`, mức log hợp lý, redact dữ liệu nhạy cảm (`LOG_REDACT_PATHS`), ghi stdout.
+- [ ] Metric RED cho endpoint mới, USE cho tài nguyên mới (pool, queue); label có cardinality thấp; không viện dẫn endpoint metric chưa triển khai (`/api/internal/metrics`).
 - [ ] Tracing tự động bật; ngữ cảnh trace được truyền qua message queue; span thủ công cho đoạn nghiệp vụ chính.
 - [ ] Luồng quan trọng có SLI/SLO; cảnh báo dựa trên SLO/burn-rate, có runbook, có người nhận.
 - [ ] Mọi lời gọi ra ngoài (HTTP, DB, Redis, AI, lock) có timeout; ngân sách timeout giảm dần theo chuỗi.
 - [ ] Retry chỉ cho lỗi tạm thời và thao tác idempotent, có backoff + jitter + giới hạn, chỉ ở một tầng.
-- [ ] Dependency không thiết yếu có circuit breaker + fallback; tài nguyên được ngăn cách (bulkhead).
+- [ ] Dependency không thiết yếu có singleflight + circuit breaker + fallback không ghi đè dữ liệu hỏng vào cache/DB (`RouteService` → Haversine); tài nguyên được ngăn cách (bulkhead).
 - [ ] Đã xác định tính năng nào có thể tắt khi quá tải, có kill switch.
-- [ ] Liveness không phụ thuộc dependency; readiness phản ánh khả năng phục vụ; graceful shutdown xử lý `SIGTERM` cho cả API và worker.
+- [ ] Liveness (`/api/health/live` với `skipDb: true`) không phụ thuộc DB; readiness (`/api/health`) phản ánh khả năng phục vụ; graceful shutdown xử lý `SIGTERM` cho cả API và worker.
 - [ ] Migration theo expand/contract, tương thích rollback; deploy có canary/rolling với tiêu chí rollback rõ ràng; feature flag cho thay đổi rủi ro.
 - [ ] RPO/RTO được định nghĩa; backup + PITR có, đã thử restore; runbook DR tồn tại.
 - [ ] Sự kiện đỉnh (kỳ thi) có load test và kế hoạch change freeze.

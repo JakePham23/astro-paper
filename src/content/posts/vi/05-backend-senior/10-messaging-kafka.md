@@ -12,7 +12,7 @@ tags:
 
 **Mục đích:** hiểu khi nào cần xử lý bất đồng bộ, chọn đúng công cụ (Kafka, RabbitMQ, SQS, Redis Streams, NATS, Postgres queue, BullMQ), và làm đúng các phần khó: đảm bảo giao nhận, idempotency, outbox, saga, retry/DLQ, thứ tự, tiến hóa schema.
 **Phạm vi công nghệ:** ví dụ TypeScript (kafkajs, BullMQ) + PostgreSQL; nguyên lý áp dụng cho mọi ngôn ngữ và broker.
-**Liên quan:** [09-scale-trieu-user.md](09-scale-trieu-user.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [09-scale-trieu-user.md](09-scale-trieu-user.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md) · [14-realtime-testing-va-kien-truc-thuc-chien.md](14-realtime-testing-va-kien-truc-thuc-chien.md) · [../06-database-chuyen-sau/03-transaction-lock-concurrency.md](../06-database-chuyen-sau/03-transaction-lock-concurrency.md)
 
 ---
 
@@ -318,7 +318,60 @@ Envelope chuẩn cho mọi sự kiện:
 
 ---
 
-## 13. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
+## 13. Ví dụ thực chiến từ Trip-Tracker: `pg-boss`, `SKIP LOCKED` & `LISTEN/NOTIFY`
+
+Đúng với nguyên tắc "không dựng Kafka khi lưu lượng chưa vượt vài nghìn job/giây", **Trip-Tracker (`v0.3`)** vận hành toàn bộ hàng đợi và thông báo ngay trên **PostgreSQL** qua 4 mảnh ghép:
+
+1. **`apps/worker` (`pg-boss`) & `withWorkerRoute`**:
+   - Worker chạy `PgBoss` với `schema: env.PGBOSS_SCHEMA` (`'pgboss'`), khóa trùng bằng `singletonKey`, và tắt êm khi nhận `SIGINT`/`SIGTERM` (`boss.stop({ graceful: true, timeout: 10_000 })` trong `apps/worker/src/runtime.ts`).
+   - Hiện tại `apps/worker/src/index.ts` đăng ký đúng **3 cron job** gọi vào `apps/web/src/app/api/internal/*` qua header `x-worker-secret` (so sánh hằng thời gian `crypto.timingSafeEqual` trong `withWorkerRoute` ở `apps/web/src/server/authz/guard.ts`):
+     - `reminders.scan` (`*/1 * * * *`) → `POST /api/internal/reminders/scan`
+     - `cleanup.hourly` (`0 * * * *`) → `POST /api/internal/cleanup/run`
+     - `analytics.rollup` (`*/15 * * * *`) → `POST /api/internal/analytics/rollup`
+2. **`content_jobs` Queue dùng `FOR UPDATE SKIP LOCKED` (`apps/web/src/server/services/content-pipeline/queue.ts`)**:
+   - `acquireNextJob()` chạy trong `withTransaction`, lọc `status = 'queued' AND scheduled_for <= now()`, sắp xếp theo `scheduledFor`, `limit(1)` và khóa `.for('update', { skipLocked: true })`.
+   - **Lưu ý thực trạng (Ground-Truth):** Route `POST /api/internal/content-pipeline/process` đã có `withWorkerRoute` và dùng `DeterministicMockLlmClient`, nhưng **chưa được `apps/worker/src/index.ts` lập lịch gọi tự động**.
+3. **`PgListenNotifyAdapter` (`hub.ts` & `bus.ts`)**:
+   - Phát sự kiện real-time giữa các node qua kênh `realtime_events` và `trip_events` của PostgreSQL `LISTEN/NOTIFY`, kèm chặn an toàn **`7500` bytes** (`Buffer.byteLength(payload, 'utf8') > 7500` → bỏ qua để không chạm ngưỡng cứng 8000B của Postgres); môi trường đơn lẻ/PGlite dùng `LocalNoopAdapter`.
+4. **`NotificationCenter` (`apps/web/src/server/notifications/center.ts`) & Stub Web Push (`reminders.ts`)**:
+   - Điều phối template (`createDefaultNotificationTemplateRegistry`), tự triệt tiêu thông báo cho chính người thao tác (`actorId === recipientUserId && !allowSelf`), bỏ qua bản trùng (`skippedDuplicate`) mà vẫn giữ `in_app_sse`, và bọc `try/catch` cô lập từng kênh gửi.
+   - **Lưu ý thực trạng (Ground-Truth):** `createDefaultWebPushSender()` trong `apps/web/src/server/services/reminders.ts` kiểm tra `isSafeWebPushEndpoint` và cặp key `VAPID_*`, nhưng **hiện vẫn là stub luôn trả `{ delivered: false }`** (chưa nối HTTP Web Push thật).
+
+```mermaid
+flowchart LR
+    Boss["apps/worker (pg-boss, PGBOSS_SCHEMA=pgboss)"] -->|"reminders.scan (*/1)"| W1["POST /api/internal/reminders/scan"]
+    Boss -->|"cleanup.hourly (0 *)"| W2["POST /api/internal/cleanup/run"]
+    Boss -->|"analytics.rollup (*/15)"| W3["POST /api/internal/analytics/rollup"]
+    W1 -->|"withWorkerRoute (x-worker-secret)"| NC["NotificationCenter (in_app_sse + WebPush stub)"]
+    NC --> PG["PgListenNotifyAdapter (<= 7500B)"]
+    PG --> SSE["RealtimeHub SSE Clients"]
+    CP["content_jobs (FOR UPDATE SKIP LOCKED)"] -.->|"Route san sang, chua schedule trong worker"| CPI["POST /api/internal/content-pipeline/process"]
+```
+
+## 14. Cây tri thức Messaging & Đối chiếu roadmap.sh
+
+```text
+Async Messaging & Background Jobs Knowledge Tree
+├── Queue vs Event Log (roadmap.sh/backend: Message Brokers)
+│   ├── Task Queue (pg-boss, BullMQ, RabbitMQ, SQS) vs Log/Stream (Kafka, Redis Streams)
+│   └── Command vs Event, Partition Key, Consumer Group & Lag
+├── Delivery Guarantees & Consistency (/system-design: Queue-Based Load Leveling)
+│   ├── At-Least-Once + Idempotent Consumer (processed_messages / singletonKey)
+│   ├── Transactional Outbox (Polling SKIP LOCKED vs CDC Debezium) & Saga
+│   └── Exponential Backoff + Jitter, DLQ, Poison Message & Schema Evolution
+└── Real-Time Pub/Sub & Worker Isolation
+    └── PG LISTEN/NOTIFY (7500B Cap) -> Valkey Pub/Sub -> Kafka Event Backbone
+```
+
+- Đối chiếu **`roadmap.sh/backend` (Message Brokers) & `/system-design` (Queue-Based Load Leveling)**: Giải quyết bài toán làm phẳng tải, tách phụ thuộc đồng bộ, và bảo đảm không mất message khi deploy (`graceful shutdown`).
+
+## 15. Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+1. **Nhánh A — Direct DB Worker & Live Web Push VAPID:** Cho `apps/worker` import trực tiếp domain services từ workspace package (bỏ HTTP hop qua `/api/internal/*`), nối thư viện `web-push` thật thay cho stub `createDefaultWebPushSender()`, và đăng ký lịch chạy `content-pipeline` khi bật AI thật.
+2. **Nhánh B — Transactional Outbox + Redis Streams / BullMQ:** Khi lưu lượng thông báo/fan-out vượt ngưỡng `LISTEN/NOTIFY` (`7500B` cap) hoặc `content_jobs` tạo bloat VACUUM trên PostgreSQL, chuyển job tốc độ cao sang BullMQ/Redis Streams kết hợp bảng Outbox.
+3. **Nhánh C — Kafka + Debezium CDC + Media Transcoding Workers:** Khi cần nhiều hệ thống độc lập tiêu thụ cùng sự kiện (`TripPublished`, `AnalyticsEvent`) với khả năng replay hàng ngày hoặc kích hoạt worker xử lý media theo sự kiện S3/R2, dựng Kafka/Redpanda + Debezium Outbox Router.
+
+## 16. Lỗi thường gặp (đặc biệt ở code do AI agent viết)
 
 - Publish sự kiện **ngoài transaction** (`await db.save(); await kafka.send()`) — dual-write, không outbox.
 - Publish **trong** transaction trước khi commit → sự kiện về dữ liệu bị rollback.
@@ -344,4 +397,5 @@ Envelope chuẩn cho mọi sự kiện:
 - [ ] Schema có version, tương thích ngược; có schema registry hoặc validate ở consumer.
 - [ ] Message không chứa bí mật; PII tối thiểu; kích thước giới hạn.
 - [ ] Giám sát: lag, tốc độ xử lý, tỷ lệ lỗi, kích thước DLQ, tuổi message cũ nhất; `traceId` truyền qua message.
-- [ ] Graceful shutdown: worker xử lý xong message đang làm rồi mới thoát, không commit dở.
+- [ ] Postgres `LISTEN/NOTIFY` có kiểm tra giới hạn payload (`<= 7500B`); worker nội bộ xác thực `x-worker-secret` bằng `timingSafeEqual` và không nhầm stub (`createDefaultWebPushSender`) là đã gửi thật.
+- [ ] Graceful shutdown: worker xử lý xong message đang làm rồi mới thoát (`boss.stop({ graceful: true })`), không commit dở.

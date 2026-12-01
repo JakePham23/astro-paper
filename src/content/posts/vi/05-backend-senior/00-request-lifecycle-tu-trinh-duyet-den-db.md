@@ -14,7 +14,7 @@ tags:
 
 **Mục đích:** Nhìn thấy bức tranh toàn cảnh (end-to-end) đường đi của một request trong hệ thống web hiện đại (lấy cảm hứng từ mô hình trực quan của *Designed to Scale* áp dụng cho LearnHub/QuestionHub) — để biết chính xác **chậm ở đâu**, **lỗi ở tầng nào**, và **trách nhiệm của từng lớp code**.
 
-**Liên quan:** [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [../07-he-thong-server/02-mang-network.md](../07-he-thong-server/02-mang-network.md) · [../07-he-thong-server/03-load-balancer-reverse-proxy.md](../07-he-thong-server/03-load-balancer-reverse-proxy.md)
+**Liên quan:** [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [14-realtime-testing-va-kien-truc-thuc-chien.md](14-realtime-testing-va-kien-truc-thuc-chien.md) · [../06-database-chuyen-sau/01-postgres-internals.md](../06-database-chuyen-sau/01-postgres-internals.md) · [../07-he-thong-server/02-mang-network.md](../07-he-thong-server/02-mang-network.md) · [../07-he-thong-server/03-load-balancer-reverse-proxy.md](../07-he-thong-server/03-load-balancer-reverse-proxy.md)
 
 ---
 
@@ -132,3 +132,100 @@ Mục tiêu chuẩn cho một API đọc/ghi thông thường: **p95 < 200ms** (
 | **Middleware + Ctrl** | `0.5 – 2ms` | `400 Bad Request`, `401`, `403` | Schema validation, fail-closed auth |
 | **Cache (RAM / Redis)** | `0.05 – 1ms` | Stale data, Stampede, Penetration | Xóa cache khi update, TTL + Jitter, cache `null` ngắn |
 | **pg.Pool + PostgreSQL** | `1 – 15ms` (có index) | `40P01` Deadlock, `40001` Serialization, `statement_timeout` | Index chuẩn, Transaction ngắn, Retry `40P01/40001` |
+
+---
+
+## 5. Ví dụ thực chiến từ Trip-Tracker: Edge Middleware → Node Guard → Dual-Driver DB
+
+Khác với mô hình Express truyền thống ở LearnHub, **Trip-Tracker (`v0.3`)** vận hành Next.js 15 App Router phía sau **Cloudflare Edge → `cloudflared` → `docker/Caddyfile`**, với ranh giới tách biệt giữa **Edge Runtime** (`middleware.ts`), **Node.js Runtime** (`guard.ts`), và **Dual-Driver DB / Admin Gateway**.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as "Client (Browser / Expo)"
+    participant CF as "Cloudflare Edge (WAF/TLS)"
+    participant TUN as "cloudflared (edge_net)"
+    participant CD as "Caddyfile (:80)"
+    participant MW as "middleware.ts (Edge Runtime)"
+    participant GD as "guard.ts (Node.js Runtime)"
+    participant DB as "Drizzle (PGlite / PG16)"
+    participant ADM as "apps/admin (:3100 Dual-Driver)"
+
+    C->>CF: "HTTPS (HTTP/2 or HTTP/3 QUIC)"
+    CF->>TUN: "Tunnel + x-origin-verify secret"
+    TUN->>CD: "HTTP tren edge_net"
+    CD->>CD: "Block /api/internal/* (403), strip -Server, set X-Trip-Trusted-IP"
+    alt "SSE stream route (@sse)"
+        CD->>GD: "Proxy voi flush_interval -1, read_timeout 0 (khong gzip)"
+    else "Standard API (<= 2MB) or Photo Upload (<= 12MB)"
+        CD->>MW: "Forward request kem read_header 5s / read_body 15s"
+    end
+    MW->>MW: "Block /.git /.env (404), xoa x-trip-trusted-ip gia, check x-origin-verify (403)"
+    MW->>GD: "Route handler (runtime='nodejs', dynamic='force-dynamic')"
+    GD->>GD: "X-Request-Id, L1 MemoryRateLimitStore, ban/404 enum, CSRF, Session"
+    GD->>DB: "pg.Pool (hoac PGlite WASM) voi statement/connection timeout"
+    DB-->>GD: "Query result"
+    GD-->>C: "JSON DTO + RateLimit-* + Referrer-Policy / X-Robots-Tag"
+    Note over ADM,DB: "Admin Portal (:3100) dung PostgresAdminGateway (prod) hoac HMAC RPC qua backend_net (dev)"
+```
+
+### 5.1 Điểm kiểm soát từng chặng trong codebase Trip-Tracker
+
+1. **Network Lockdown (`docker-compose.prod.yml`)**: `postgres`, `mailpit`, `minio` chỉ gắn vào `backend_net` (`internal: true`, `ports: !reset []`). `app` (`:3000`) và `admin` (`:3100`) bind `127.0.0.1`, chạy non-root với `cap_drop: [ALL]`, `no-new-privileges: true`, `ulimits.nofile: 65536`.
+2. **Reverse Proxy (`docker/Caddyfile`)**: Ép `read_header 5s`, `read_body 15s`, `idle 120s`, `max_header_size 16KB` (chặn Slowloris). Chặn `/.git*`, `/.env*`, `/api/internal/*` với `403`. Xóa và ghi đè `X-Trip-Trusted-IP {remote_host}` để tầng app không tin header giả từ ngoài. Tách riêng 4 đường dẫn SSE vào `@sse` (`flush_interval -1`, không qua `encode zstd gzip`).
+3. **Edge Gatekeeper (`apps/web/src/middleware.ts`)**: Chạy `applyMiddlewarePolicy` trên Edge Runtime (chỉ dùng Web Standard APIs). Xóa `x-bot-suspicion` và `x-trip-trusted-ip` giả nếu `TRUSTED_PROXY_MODE !== 'caddy'`, kiểm tra `x-origin-verify` bằng `constantTimeEqualsAscii` với `CLOUDFLARE_ORIGIN_SECRET` ở production (trừ `/api/health` và `/api/health/live`), chặn bot UA trên `/api/*` (`403`), gắn `Referrer-Policy: no-referrer` cho capability URLs và `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet`.
+4. **Node.js Route Guard (`apps/web/src/server/authz/guard.ts`)**: Mọi API route đều được bọc bằng `withAuthenticatedRoute`, `withOptionalAuthRoute`, `withPublicRoute` (allowlist), hoặc `withWorkerRoute` (`timingSafeEqual` trên `x-worker-secret`). `enforceIngressGuards` chuẩn hóa `X-Request-Id` (`resolveSafeRequestId` chỉ nhận UUID hợp lệ), kiểm tra `ban:ip:<ipHmac>` (24h), `enum404:<policy>:<ipHmac>` (10 lần 404 trong 5 phút → chặn 15 phút), và L1 `MemoryRateLimitStore`.
+5. **Dual-Driver DB (`apps/web/src/server/db/index.ts`)**: Ở production (`postgres`), dùng `pg.Pool` (`idleTimeoutMillis: 30_000`, `connectionTimeoutMillis: 5_000`) + `getReadDb()` trỏ sang `DATABASE_READ_URL` (nếu cấu hình) + `DATABASE_DIRECT_URL` giữ `pg_advisory_lock(84729104)` khi chạy migration. Ở chế độ `$0` (`pglite`), dùng WASM Postgres kèm `citext`, `pg_trgm`, `unaccent`.
+
+### 5.2 Edge Runtime vs Node.js Runtime, V8/Native RAM và HTTP/1.1–HTTP/2–HTTP/3
+
+| Khía cạnh | Edge Runtime (`middleware.ts`) | Node.js Runtime (`guard.ts`, `route.ts`) |
+|---|---|---|
+| **API hỗ trợ** | Web Standard (`Request`, `Response`, `crypto.subtle`) | Đầy đủ Node (`node:crypto`, `fs`, `zlib`, `pg`, TCP sockets) |
+| **Truy cập DB / Native C++** | **Không** (cấm import `db/index.ts`, `@node-rs/argon2`, `sharp`, `pino`) | **Có** (`pg.Pool`, `PGlite` WASM, `sharp`, `argon2`) |
+| **Đặc thù bộ nhớ & CPU** | Footprint nhỏ, cold start cực nhanh | **V8 Heap** tách biệt với **Native/WASM RAM** (`sharp` C++ buffers, `PGlite` WASM heap) — dễ OOM nếu thiếu `Semaphore` hoặc streaming |
+| **Rủi ro Event Loop** | Không được block bằng crypto nặng | V8 đơn luồng: JSON.parse khổng lồ, regex catastrophic, hoặc ZIP nén đồng bộ sẽ làm đứng toàn bộ request khác |
+
+Về giao thức truyền tải:
+- **HTTP/1.1**: Bị Head-of-Line (HoL) blocking ở tầng ứng dụng; trình duyệt phải mở 6 kết nối TCP/host → SSE rất dễ chạm giới hạn 6 tab/domain.
+- **HTTP/2**: Multiplexing nhiều stream trên **1 kết nối TCP** + nén header HPACK → giải quyết giới hạn tab SSE; nhưng vẫn còn HoL blocking ở tầng TCP nếu rớt 1 gói tin.
+- **HTTP/3 (QUIC trên UDP)**: Loại bỏ TCP HoL blocking, hỗ trợ 0-RTT reconnect khi người dùng di chuyển giữa Wi-Fi và 4G/5G (đặc biệt hữu ích cho mobile/Expo khi bật Cloudflare Edge).
+
+---
+
+## 6. Cây tri thức Request Lifecycle & Đối chiếu roadmap.sh
+
+```text
+Request Lifecycle Knowledge Tree
+├── Internet & Transport (roadmap.sh/backend: Internet)
+│   ├── DNS Hierarchy & TTL Caching
+│   ├── TCP 3-Way Handshake, TLS 1.3 & HTTP/1.1 -> HTTP/2 -> HTTP/3 QUIC
+│   └── CDN/WAF Edge Termination & Origin Hiding (Cloudflare + cloudflared)
+├── Web Servers & Reverse Proxy (roadmap.sh/backend: Web Servers; /linux)
+│   ├── Slowloris Timeouts (read_header / read_body), Body Caps & Header Stripping
+│   └── SSE Buffering Bypass (flush_interval -1, no gzip)
+└── OS & Runtime Internals (roadmap.sh/backend: OS & General Knowledge; /docker)
+    ├── Edge Runtime (L7 Filter) vs Node.js Event Loop (V8 Heap vs Native/WASM RAM)
+    └── Connection Pooling (pg.Pool / PgBouncer) & Cascading Latency Budgets
+```
+
+- Đối chiếu **`roadmap.sh/backend`**: Phủ trực tiếp cụm *Internet*, *OS and General Knowledge* (Processes, Concurrency, I/O & Memory Management), và *Web Servers* (`Caddy`, `Nginx`).
+- Đối chiếu **`roadmap.sh/linux` & `/docker`**: Giải thích lý do cần `ulimits.nofile: 65536`, `cap_drop: [ALL]`, và cô lập mạng `internal: true`.
+
+---
+
+## 7. Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+1. **Nhánh A — Single-Cluster HA (Near-Term Scale):** Khi lưu lượng vượt 1 VPS, chạy nhiều replica `app` sau Load Balancer, chuyển DB sang Managed PG16 + PgBouncer + Valkey HA, và bật Cloudflare Turnstile/WAF rules nâng cao ở Edge.
+2. **Nhánh B — Edge Compute & Offloaded Media CDN:** Đưa các route đọc tĩnh/geo-routing lên Edge Workers và offload tải ảnh sang Cloudflare R2/S3 với `307` presigned URL để giải phóng hoàn toàn Node.js worker khỏi I/O ảnh.
+3. **Nhánh C — Multi-Region Active-Active & Kubernetes Ingress:** Tách lưu lượng theo vùng địa lý với HTTP/3 Anycast, Kubernetes Ingress + HPA, và Connection Draining tự động theo Readiness Probe.
+
+---
+
+## Checklist review
+
+- [ ] Mọi logic kiểm tra auth/DB/native crypto nằm ở Node.js runtime (`runtime = 'nodejs'`), không import nhầm vào `middleware.ts` (Edge Runtime).
+- [ ] Reverse proxy (Caddy/Nginx) xóa/ghi đè `X-Trip-Trusted-IP` / `X-Forwarded-For` và tắt buffering/gzip cho SSE; backend chỉ tin header proxy khi cấu hình `TRUSTED_PROXY_MODE` khớp hạ tầng thật.
+- [ ] Origin được ẩn hoàn toàn khỏi public internet (`backend_net` `internal: true` hoặc firewall + `x-origin-verify` kiểm tra hằng thời gian).
+- [ ] Có timeout giảm dần từ ngoài vào trong (proxy read/body → HTTP handler → `pg.Pool` `connectionTimeoutMillis` / `statement_timeout`).
+- [ ] Không có tác vụ đồng bộ nặng CPU/RAM (nén ZIP lớn, xử lý ảnh không giới hạn, `JSON.parse` body không trần) chặn Event Loop của Node.js.

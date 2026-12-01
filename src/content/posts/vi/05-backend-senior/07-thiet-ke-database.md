@@ -2,6 +2,7 @@
 title: "Thiết kế và vận hành cơ sở dữ liệu"
 description: "nắm những quyết định về database ảnh hưởng lớn nhất tới tính đúng đắn và hiệu năng ở quy mô hàng triệu user — và đọc được code/migration do agent viết để phát hiện vấn đề."
 pubDatetime: 2026-11-19T02:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -11,9 +12,32 @@ tags:
 # Thiết kế và vận hành cơ sở dữ liệu
 
 **Mục đích:** nắm những quyết định về database ảnh hưởng lớn nhất tới tính đúng đắn và hiệu năng ở quy mô hàng triệu user — và đọc được code/migration do agent viết để phát hiện vấn đề.
-Ví dụ: **LearnHub** (5 triệu user, 200k đồng thời). Minh họa bằng PostgreSQL 16+; phần lớn khái niệm (index, isolation, locking, migration) áp dụng cho MySQL, SQL Server, Oracle với cú pháp khác.
+Ví dụ nền: **LearnHub** (5 triệu user, 200k đồng thời), kèm **Case study thực chiến từ Trip-Tracker (`v0.3`)** về kiến trúc Dual-Driver `PGlite`/`pg.Pool`, 62 bảng Drizzle, 25 migrations, partial/covering indexes, HMAC keyset pagination và MVCC atomic UPSERT. Minh họa bằng PostgreSQL 16+; phần lớn khái niệm (index, isolation, locking, migration) áp dụng cho MySQL, SQL Server, Oracle với cú pháp khác.
 
-**Liên quan:** [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [05-module-bai-viet-kiem-duyet.md](05-module-bai-viet-kiem-duyet.md) · [06-module-bai-kiem-tra-cham-bai.md](06-module-bai-kiem-tra-cham-bai.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Chuyên sâu PostgreSQL DBA:** [01-postgres-internals.md](../06-database-chuyen-sau/01-postgres-internals.md) · [02-index-query-tuning.md](../06-database-chuyen-sau/02-index-query-tuning.md) · [03-transaction-lock-concurrency.md](../06-database-chuyen-sau/03-transaction-lock-concurrency.md) · [04-replication-ha.md](../06-database-chuyen-sau/04-replication-ha.md) · [06-partition-sharding.md](../06-database-chuyen-sau/06-partition-sharding.md) · [08-migration-schema-evolution.md](../06-database-chuyen-sau/08-migration-schema-evolution.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Relational Databases, NoSQL, More about Databases, Scaling Databases) · [`roadmap.sh/sql`](https://roadmap.sh/sql) · [`roadmap.sh/postgresql-dba`](https://roadmap.sh/postgresql-dba) · [`roadmap.sh/redis`](https://roadmap.sh/redis)
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Database Engineering & Operations (/backend + /sql + /postgresql-dba)
+├── 1. Data Modeling & Primary Keys
+│   ├── 3NF vs Intentional Denormalization (JSONB, counter cache, rollups)
+│   └── bigint identity vs UUIDv4 (page split) vs UUIDv7 (B-tree locality)
+├── 2. Indexing & Query Optimization
+│   ├── B-Tree, Composite (equality -> range), Covering (INCLUDE), Partial, GIN (tsvector + pg_trgm)
+│   └── EXPLAIN (ANALYZE, BUFFERS), N+1 elimination, HMAC Keyset Pagination, pg_stat_statements
+├── 3. Concurrency, MVCC & Locking
+│   ├── READ COMMITTED Lost Update vs Atomic INSERT ... ON CONFLICT DO UPDATE
+│   └── Optimistic (version) vs Pessimistic (FOR UPDATE SKIP LOCKED), pg_advisory_lock
+├── 4. Dual-Driver, Pooling & High Availability
+│   ├── PGlite WASM ($0 local-first) vs pg.Pool + getReadDb() (DATABASE_READ_URL)
+│   └── PgBouncer (transaction mode), Read Replicas (LSN read-your-writes), PITR
+└── 5. Evolution, Partitioning & CAP/PACELC
+    ├── Expand/Contract migrations, parity guards (migrations/*.sql <-> _journal.json)
+    └── Range Partitioning, Sharding (Citus), NoSQL trade-offs & CAP/PACELC
+```
 
 ---
 
@@ -281,6 +305,85 @@ Quy tắc: bắt đầu với PostgreSQL; thêm hệ khác khi có **mẫu truy 
 - Backup lưu ở vùng/tài khoản khác, mã hóa, bất biến (chống ransomware).
 - **Diễn tập khôi phục định kỳ** — backup chưa từng khôi phục thử coi như không có.
 - Replica **không phải** backup: lệnh xóa nhầm được sao chép sang replica ngay.
+
+---
+
+## 14.1 Case study thực chiến từ Trip-Tracker (v0.3): Dual-Driver `PGlite`/PG16, 62 Bảng, 25 Migrations, Partial Indexes & MVCC Atomic UPSERT
+
+Trip-Tracker chọn kiến trúc **Postgres-first ở mọi môi trường** (`ADR-001`): chạy không tốn phí bằng `PGlite` (Postgres biên dịch sang WebAssembly) ở local dev/test và chuyển mượt sang PostgreSQL 16+ (`pg.Pool`) ở production trên cùng một schema Drizzle ORM (`apps/web/src/server/db/`). (Xem thêm internals MVCC, WAL, VACUUM và B-tree chuyên sâu tại [01-postgres-internals.md](../06-database-chuyen-sau/01-postgres-internals.md), [02-index-query-tuning.md](../06-database-chuyen-sau/02-index-query-tuning.md) và [03-transaction-lock-concurrency.md](../06-database-chuyen-sau/03-transaction-lock-concurrency.md).)
+
+### 1. Dual-Driver Boot Topology, Read Replica & `pg_advisory_lock` (`apps/web/src/server/db/index.ts`)
+
+```mermaid
+flowchart TD
+    ENV{"DATABASE_DRIVER?"} -->|"pglite ($0 local/test)"| PGL["createPgliteClient()\nWASM extensions: citext, pg_trgm, unaccent"]
+    PGL --> MIGP["migratePglite() + seedSystemLibrary()"]
+    ENV -->|"postgres (production)"| POOL["pg.Pool (DATABASE_URL, max=DB_POOL_MAX)"]
+    ENV -->|"DATABASE_READ_URL set"| RPOOL["getReadDb() -> readPool\n(fallback primary neu khong cau hinh)"]
+    ENV -->|"DB_AUTO_MIGRATE_ON_BOOT=true"| DIR["directPool (DATABASE_DIRECT_URL, max=2)"]
+    DIR --> LOCK["SELECT pg_advisory_lock(84729104)\n(chi co trong db/index.ts, migrate.ts CLI khong giu lock)"]
+    LOCK --> MIGPG["migrateNodePg() + seedSystemLibrary()"]
+    MIGPG --> UNLOCK["finally: pg_advisory_unlock(84729104)"]
+```
+
+- **Tương thích extension WASM ↔ PG16**: `createPgliteClient()` nạp sẵn `{ citext, pg_trgm, unaccent }` để các migration full-text search và email case-insensitive chạy giống hệt PostgreSQL 16 thật.
+- **Boot migration an toàn đa pod**: Khi `DB_AUTO_MIGRATE_ON_BOOT=true`, `createRuntime()` mở một `directPool` ngắn hạn (`DATABASE_DIRECT_URL || DATABASE_URL`, `max: 2` — tránh đi qua PgBouncer transaction mode vốn không hỗ trợ session advisory lock), giữ **`pg_advisory_lock(84729104)`** (`MIGRATION_ADVISORY_LOCK_ID`) trong suốt `migrateNodePg()` + `seedSystemLibrary()` rồi mới mở khóa ở `finally`. *(Lưu ý: `apps/web/src/server/db/migrate.ts` là standalone CLI runner không đặt advisory lock; lock nằm trong `db/index.ts`.)*
+- **Read/Write Split & Health Cache**: `getReadDb()` trả `runtime.readDb ?? runtime.db` (từ `DATABASE_READ_URL`); `checkDatabaseHealth()` chạy `SELECT 1` với cache `HEALTH_CACHE_TTL_MS = 5_000` (5 giây).
+
+### 2. Schema Inventory, Parity Guard & Partial/Covering Indexes
+
+- **62 bảng (`pgTable`)** trải trên `apps/web/src/server/db/schema/*.ts` và **25 SQL migrations** từ `0000_enable_extensions.sql` đến `0025_admin_performance_indexes.sql` *(lưu ý: số `0017` được bỏ qua trong chuỗi)*.
+- **Kiểm soát parity tự động (`migrate.test.ts`)**: Mọi migration `.sql` bắt buộc khớp 1:1 với `migrations/meta/_journal.json`, không trùng prefix 4 chữ số, `idx` liên tiếp và `when` tăng dần.
+- **Các nhóm index thực chiến tiêu biểu**:
+  - `0014_scale_search_indexes_pagination.sql`: GIN FTS `places_search_tsv_idx` + GIN trigram `places_search_trgm_idx`, composite `places_scope_hot_area_name_id_idx`, partial `posts_public_published_idx`.
+  - `0024` & `0025_admin_performance_indexes.sql`: partial index `stops_place_id_idx`, `places_geo_active_idx`, `trips_visibility_active_idx`, `posts_moderation_queue_idx` (`WHERE deleted_at IS NULL AND status IN ('pending_review', 'approved')`), `feedback_tickets_open_sla_idx`, và `audit_log_outcome_scope_created_idx`.
+- **Giám sát query chậm**: Khi vận hành PG16 production, kích hoạt `pg_stat_statements` (trên Postgres managed/container) kết hợp logging slow query để đối chiếu các truy vấn quét tuần tự hoặc cache hit thấp trước khi thêm index mới.
+
+### 3. HMAC Keyset Pagination (`apps/web/src/server/services/library.ts`)
+
+- `listPlacesPage()` loại bỏ hoàn toàn `OFFSET` sâu bằng tuple comparison `(${places.area}, ${places.name}, ${places.id}) > (...)` với `LIMIT effectiveLimit + 1`.
+- Cursor (`PlacesKeysetCursor`: `v`, `hot`, `area`, `name`, `id`, `depth`, `fh`) được ký HMAC-SHA256 (`signCursorPayload` + `crypto.timingSafeEqual` trong `decodePlacesCursor`), gắn `filterHash` (`sha256Hex(...).slice(0, 16)`) để từ chối cursor dùng chéo bộ lọc, và chặn cào dữ liệu ẩn danh qua `ANONYMOUS_PLACES_MAX_DEPTH = 240`.
+
+### 4. MVCC `READ COMMITTED` Lost Update vs Atomic UPSERT (`rate-limit-store.ts`)
+
+```mermaid
+sequenceDiagram
+    participant T1 as "Request T1 (count=4)"
+    participant T2 as "Request T2 (count=4)"
+    participant DB as "PostgreSQL READ COMMITTED"
+
+    Note over T1,DB: "Anti-pattern: SELECT -> UPDATE (Lost Update)"
+    T1->>DB: "SELECT count FROM rate_limits -> 4"
+    T2->>DB: "SELECT count FROM rate_limits -> 4"
+    T1->>DB: "UPDATE SET count = 5"
+    T2->>DB: "UPDATE SET count = 5 (de mat luot dem cua T1)"
+
+    Note over T1,DB: "Chuan Trip-Tracker: PostgresAtomicRateLimitStore.consume()"
+    T1->>DB: "INSERT ... ON CONFLICT (key) DO UPDATE SET count = CASE ... RETURNING"
+    T2->>DB: "Doi row lock -> chay UPDATE tren snapshot moi nhat -> count = 6"
+```
+
+Thay vì tách `SELECT` rồi `INSERT/UPDATE` dễ bị Lost Update dưới mức cô lập `READ COMMITTED`, `PostgresAtomicRateLimitStore.consume()` thực thi **một câu lệnh nguyên tử duy nhất** `INSERT INTO rate_limits ... ON CONFLICT (key) DO UPDATE SET ... RETURNING` dùng biểu thức `CASE` ngay trong SQL để vừa giữ nguyên `blocked_until > now`, vừa reset cửa sổ hết hạn hoặc cộng dồn `count + cost` không mất lượt.
+
+### 5. Tóm tắt CAP / PACELC khi chọn kho dữ liệu cho Trip-Tracker
+
+| Hệ thống / Thành phần | Phân loại CAP / PACELC | Lựa chọn kiến trúc ở Trip-Tracker |
+|---|---|---|
+| **PostgreSQL 16 Primary** | **CP / PC-EC** (ưu tiên Consistency khi phân mảnh mạng hoặc khi bình thường) | Dữ liệu nghiệp vụ chuẩn (tài khoản, phân quyền, `stops.version`, `sessions`, `audit_log`) luôn ghi & đọc quyết định trên primary |
+| **PostgreSQL Read Replica (`getReadDb()`)** | **PA / EL** (ưu tiên Latency & Availability cho đường đọc công khai, chấp nhận replication lag ms) | Chỉ dùng cho catalog/explore công khai, không dùng kiểm tra quyền hay rate-limit auth |
+| **Valkey / Redis (Nhánh mở rộng)** | **PA / EL** (tối ưu độ trễ sub-millisecond, chấp nhận mất dữ liệu tạm thời nếu không bật sync AOF) | Chỉ giữ hot cache / ephemeral counters / Pub-Sub, không làm nguồn chân lý duy nhất cho dữ liệu bền vững |
+
+---
+
+## 14.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — PgBouncer Transaction Mode + Read Replica LSN Tracking** | Khi số pod Web/Worker vượt giới hạn `max_connections` của PG16 hoặc lưu lượng đọc catalog >70% tải DB | Không dùng được session-level state (`SET`, `LISTEN`, session advisory lock) qua transaction pool; tăng độ phức tạp LSN check | (1) Đặt PgBouncer `transaction` mode phía trước `DATABASE_URL`, giữ `DATABASE_DIRECT_URL` cho migration (`pg_advisory_lock`) và `PgListenNotifyAdapter`; (2) Thêm kiểm tra `pg_last_wal_replay_lsn()` cho các đường cần read-your-writes ([04-replication-ha.md](../06-database-chuyen-sau/04-replication-ha.md)) |
+| **Nhánh B — Range Partitioning (`web_analytics_events`, `audit_log`) + PITR** | Khi bảng telemetry/audit vượt >50–100 triệu dòng hoặc retention purge gây VACUUM bloat | Khóa chính phải chứa cột `created_at`; truy vấn thiếu filter thời gian sẽ quét mọi partition | (1) Chuyển `web_analytics_events` và `audit_log` sang `PARTITION BY RANGE (created_at)` theo tháng ([06-partition-sharding.md](../06-database-chuyen-sau/06-partition-sharding.md)); (2) Dùng `DROP/DETACH PARTITION` thay `DELETE` hàng loạt; (3) Cấu hình WAL-G / pgBackRest PITR |
+| **Nhánh C — Dedicated OLAP (ClickHouse/DuckDB) & Citus Sharding** | Khi `analytics.rollup` hoặc tổng hợp ad-hoc làm chậm OLTP primary, hoặc tải ghi vượt 1 primary | Vận hành thêm hệ thống phân tích cột / phân mảnh shard, truy vấn chéo shard phức tạp | (1) Stream `web_analytics_events` sang ClickHouse/DuckDB cho dashboard Admin; (2) Chỉ cân nhắc Citus sharding theo `user_id`/`trip_id` khi đã tối đa hóa vertical scale + read replicas + caching |
+
+---
 
 ## 15. Lỗi agent AI hay mắc
 

@@ -2,6 +2,7 @@
 title: "Module bài kiểm tra, nộp bài và chấm bài"
 description: "thiết kế module thi/bài tập sao cho công bằng, không mất bài, không nộp trùng, chịu được đỉnh tải lúc bắt đầu thi, và biết phải kiểm tra gì trong code agent viết."
 pubDatetime: 2026-11-19T03:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -10,9 +11,28 @@ tags:
 # Module bài kiểm tra, nộp bài và chấm bài
 
 **Mục đích:** thiết kế module thi/bài tập sao cho **công bằng, không mất bài, không nộp trùng, chịu được đỉnh tải lúc bắt đầu thi**, và biết phải kiểm tra gì trong code agent viết.
-Ví dụ: **LearnHub** (5 triệu user; một kỳ thi cuối khóa có thể có 50.000 thí sinh bấm "Bắt đầu" trong cùng một phút). Code TypeScript + PostgreSQL + Redis; khái niệm áp dụng cho mọi stack.
+Ví dụ nền: **LearnHub** (5 triệu user; một kỳ thi cuối khóa có thể có 50.000 thí sinh bấm "Bắt đầu" trong cùng một phút), kết hợp **Case study thực chiến từ Trip-Tracker (`v0.3`)** cho các bài toán tương đương về concurrency (`stops.version`), hàng đợi Postgres (`FOR UPDATE SKIP LOCKED`) và batch idempotent (`analytics.rollup`). Code TypeScript + PostgreSQL + Redis; khái niệm áp dụng cho mọi stack.
 
-**Liên quan:** [03-phan-quyen.md](03-phan-quyen.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [03-phan-quyen.md](03-phan-quyen.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Relational Databases, More about Databases: ACID/Transactions, Message Brokers) · [`roadmap.sh/postgresql-dba`](https://roadmap.sh/postgresql-dba) (Locks, MVCC, `SKIP LOCKED`)
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Stateful Workflows, Concurrency & Idempotency (/backend + /postgresql-dba)
+├── 1. Server-Authoritative State & Timing
+│   ├── DB now() deadline_at + frozen question versions + answer_key isolation
+│   └── Atomic state transitions (WHERE status = 'in_progress')
+├── 2. Optimistic Concurrency & Out-of-Order Autosave
+│   ├── client_seq monotonic guard (WHERE client_seq < EXCLUDED.client_seq)
+│   └── Optimistic lock (stops.version -> 409 CONFLICT + { latestStop })
+├── 3. Worker Queues & Idempotent Batch Execution
+│   ├── FOR UPDATE SKIP LOCKED (content_jobs acquireNextJob)
+│   └── pg-boss singletonKey cron + DELETE + ON CONFLICT DO UPDATE (analytics.rollup)
+└── 4. Thundering Herd, Sandboxing & Audit
+    ├── pg_advisory_xact_lock, read-your-writes on primary, KEDA runner scaling
+    └── Append-only attempt_events & zero hard delete
+```
 
 ---
 
@@ -100,12 +120,12 @@ sequenceDiagram
     participant DB
     C->>API: POST /v1/exams/{id}/attempts (Idempotency-Key)
     API->>API: kiểm tra quyền: ghi danh khóa học, now ∈ [opens_at, closes_at)
-    API->>DB: BEGIN; đếm lượt đã dùng < max_attempts; còn lượt in_progress?
+    API->>DB: BEGIN · đếm lượt đã dùng < max_attempts · còn lượt in_progress?
     alt đã có lượt in_progress
         API-->>C: 200 trả lại lượt đó (tiếp tục, không tạo mới)
     else
         API->>DB: INSERT attempts(deadline_at = least(now()+duration, closes_at), question_order, option_seed)
-        API->>DB: INSERT attempt_events(started); COMMIT
+        API->>DB: INSERT attempt_events(started) · COMMIT
         API-->>C: 201 {attemptId, deadlineAt, serverNow, questions (không có đáp án)}
     end
 ```
@@ -311,6 +331,51 @@ Xem thêm [09-scale-trieu-user.md](09-scale-trieu-user.md).
 - Đồng bộ thời gian máy chủ (NTP); mọi so sánh thời gian dùng một nguồn (DB `now()`).
 - Sao lưu + PITR trước kỳ thi lớn; kiểm tra khôi phục được ([07-thiet-ke-database.md](07-thiet-ke-database.md)).
 - Sự cố giữa kỳ thi (DB sập 5 phút): cần quy trình gia hạn hàng loạt có ghi nhận (`extension_seconds` + lý do), không sửa tay `deadline_at`.
+
+---
+
+## 10.1 Case study thực chiến từ Trip-Tracker (v0.3): Optimistic Locking, `SKIP LOCKED` Queue & Idempotent Rollup
+
+Tuy Trip-Tracker là nền tảng lập kế hoạch du lịch (không phải LMS thi cử), 3 bài toán cốt lõi của module thi cử — **tranh chấp cập nhật đồng thời**, **hàng đợi worker không trùng lặp** và **tính điểm/thống kê idempotent** — đều hiện diện trực tiếp trong production codebase:
+
+### 1. Optimistic Locking với Client Resync (`apps/web/src/server/services/trips.ts`)
+
+- Khi nhiều thành viên (hoặc 2 tab) cùng chỉnh sửa một điểm dừng (`stops`), thay vì giữ khóa bi quan `SELECT ... FOR UPDATE`, `updateStop` dùng cập nhật có điều kiện:
+  - `SET version = input.version + 1` kèm điều kiện `WHERE id = stopId AND tripId = trip.id AND version = input.version`.
+- Nếu `updated.length === 0`, service tải lại bản ghi mới nhất từ DB và ném **`409 CONFLICT`** kèm payload **`{ latestStop: toStopDto(latest) }`** để client đồng bộ ngay mà không mất trạng thái UI (cùng nguyên lý với `clientSeq` / `If-Match` khi autosave bài thi).
+
+### 2. Hàng đợi PostgreSQL `FOR UPDATE SKIP LOCKED` (`content-pipeline/queue.ts`)
+
+- Trong `apps/web/src/server/services/content-pipeline/queue.ts`, hàm `acquireNextJob(db, workerId)` bọc trong `withTransaction()` truy vấn `content_jobs`:
+  - `WHERE status = 'queued' AND scheduled_for <= now() ORDER BY scheduled_for LIMIT 1` kèm **`.for('update', { skipLocked: true })`**.
+  - Ngay trong cùng transaction, cập nhật `status: 'processing'`, `lockedBy: workerId`, `lockedAt`, `attempts: job.attempts + 1` với chốt chặn `WHERE id = job.id AND status = 'queued'`. Nhiều worker instance chạy song song sẽ không bao giờ xử lý trùng cùng một job.
+- *(Ghi chú ground-truth: endpoint `/api/internal/content-pipeline/process` được bảo vệ bằng `withWorkerRoute`, hiện sẵn sàng gọi theo nhu cầu/manual và chưa được đặt lịch cron trong `apps/worker/src/index.ts`.)*
+
+### 3. Batch Rollup Idempotent qua `pg-boss` (`analyticsRollupJob.ts` + `services/analytics.ts`)
+
+```mermaid
+flowchart LR
+    CRON["pg-boss cron */15 * * * *\nsingletonKey='analytics.rollup'"] --> POST["POST /api/internal/analytics/rollup\n(withWorkerRoute x-worker-secret)"]
+    POST --> TX["db.transaction():\nrunAnalyticsRollupWindow(lookbackDays=2)"]
+    TX --> DEL["DELETE metric_date >= windowStartDate\n(xoa sạch rollup cũ trong cửa sổ 2 ngày)"]
+    DEL --> INS["INSERT ... ON CONFLICT DO UPDATE\n(tính lại từ raw events đã lọc Nghị định 13)"]
+    INS --> IDEM["Chạy lại N lần cho kết quả giống hệt\n(tự động phản ánh user erasure)"]
+```
+
+- `apps/worker/src/analyticsRollupJob.ts` đăng ký hàng đợi `ANALYTICS_ROLLUP_JOB_QUEUE = 'analytics.rollup'` chạy mỗi 15 phút (`ANALYTICS_ROLLUP_JOB_CRON = '*/15 * * * *'`) với `singletonKey: 'analytics.rollup'` để không chồng chéo tick.
+- `runAnalyticsRollupWindow(ctx.db, { lookbackDays: 2 })` (`apps/web/src/server/services/analytics.ts`) thực hiện trong `db.transaction()`: xóa toàn bộ bản ghi tổng hợp từ `windowStartDate` trở về sau rồi tổng hợp lại bằng `INSERT ... ON CONFLICT DO UPDATE`. Nhờ vậy, việc retry khi lỗi giữa chừng hoặc khi có user xóa dữ liệu theo Nghị định 13/2023 đều **idempotent 100%**.
+
+---
+
+## 10.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Direct Worker DB Execution + Redis Streams/BullMQ** | Khi bước HTTP `apps/worker -> /api/internal/*` trở thành điểm nghẽn timeout hoặc cần tốc độ lấy job >1000 jobs/s | Worker cần truy cập thẳng DB/Redis và chia sẻ service code qua `packages/server-core` | (1) Chuyển `runAnalyticsRollupWindow` và `acquireNextJob` sang `packages/server-core` để `apps/worker` chạy trực tiếp không qua HTTP; (2) Dùng `LISTEN/NOTIFY` hoặc BullMQ/Redis Streams để kích hoạt job tức thì |
+| **Nhánh B — KEDA Autoscaling & Dead-Letter Queue (DLQ)** | Khi chạy các tác vụ nặng (chấm code sandbox, xuất PDF/ZIP lớn, AI enrichment) có đỉnh tải theo giờ | Tăng độ phức tạp hạ tầng Kubernetes/KEDA và giao diện quản trị replay DLQ | (1) Gắn `maxAttempts` + bảng `content_jobs_dlq` (hoặc `pg-boss` dead letter); (2) Autoscale runner dựa trên độ sâu hàng đợi `status = 'queued'` |
+| **Nhánh C — Event-Sourced Audit Log + CQRS Projections** | Khi cần tái hiện toàn bộ lịch sử thay đổi (lượt thi, lịch trình, điểm số) theo từng mốc thời gian kiểm toán | Chi phí lưu trữ event log và phải xử lý schema evolution của sự kiện | (1) Ghi mọi mutation thành sự kiện bất biến (`attempt_events` / `trip_events`); (2) Xây Read Projection tách biệt cho leaderboard / timeline |
+
+---
 
 ## 11. Lỗi agent AI hay mắc
 

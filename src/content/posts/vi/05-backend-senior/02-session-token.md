@@ -2,6 +2,7 @@
 title: "Session và Token – duy trì đăng nhập"
 description: "chọn và thiết kế đúng cơ chế duy trì đăng nhập (session phía server hay JWT), cookie, CSRF, access/refresh token, thu hồi, logout một/mọi thiết bị, timeout, và vận hành ở quy..."
 pubDatetime: 2026-11-19T07:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -11,9 +12,31 @@ tags:
 # Session và Token – duy trì đăng nhập
 
 **Mục đích:** chọn và thiết kế đúng cơ chế duy trì đăng nhập (session phía server hay JWT), cookie, CSRF, access/refresh token, thu hồi, logout một/mọi thiết bị, timeout, và vận hành ở quy mô 200k user đồng thời.
-**Liên quan:** [01-authentication.md](01-authentication.md) · [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [01-authentication.md](01-authentication.md) · [03-phan-quyen.md](03-phan-quyen.md) · [04-module-tai-khoan.md](04-module-tai-khoan.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [09-scale-trieu-user.md](09-scale-trieu-user.md) · [11-bao-mat.md](11-bao-mat.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Web Security: Cookie/Session, JWT, OAuth 2.0) · [`roadmap.sh/api-design`](https://roadmap.sh/api-design) (Authentication: Cookies, Bearer Tokens, Token Rotation, BFF)
 
-> Ví dụ TypeScript + PostgreSQL + Redis; khái niệm áp dụng cho mọi stack.
+> Ví dụ nền dùng TypeScript + PostgreSQL + Redis, đối chiếu trực tiếp với **Case study thực chiến từ Trip-Tracker (`v0.3`)** cho mô hình Dual Cookie/Bearer và Admin Portal Isolation. Khái niệm áp dụng cho mọi stack.
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Session & Token Architecture (/backend: Web Security + /api-design)
+├── 1. Session Models (Opaque Server Session vs Stateless JWT)
+│   ├── Trade-offs: Revocation speed, payload size, CPU vs I/O
+│   └── Phantom Token / BFF pattern (edge cookie -> internal short-lived JWT)
+├── 2. Web Cookie Hardening & CSRF Defense
+│   ├── __Host- prefix, HttpOnly, Secure, SameSite=Lax vs Strict
+│   └── Origin / Referer / Sec-Fetch-Site verification (vs Bearer exemption)
+├── 3. Mobile / API Token Lifecycle
+│   ├── Opaque Bearer / Short-lived Access + Refresh Token Rotation (FOR UPDATE)
+│   └── Token Family reuse detection, JWT alg allowlist & JWKS (kid)
+├── 4. Session Scale & Eviction
+│   ├── SHA-256 token hashing at rest, lastUsedAt write throttling
+│   └── Concurrent session cap eviction, security_version / user_ver invalidation
+└── 5. Admin & Privileged Isolation
+    ├── Separate __Host-trip_admin_session (SameSite=Strict, 15m/8h, cap 3)
+    └── Single-use HMAC Handoff (60s nonce) & Cloudflare Access RS256 JWKS
+```
 
 ---
 
@@ -280,6 +303,68 @@ Logout dùng `POST` (không `GET` — tránh bị kích hoạt bởi `<img src>`
 | SPA khác domain với API | **BFF (Backend-for-Frontend)**: BFF cùng site giữ token, trình duyệt chỉ có cookie session với BFF. Tránh lưu token trong `localStorage` |
 | Mobile native | OAuth Authorization Code + PKCE qua system browser; access token ngắn trong bộ nhớ, refresh token trong Keychain/Keystore; rotation; có thể DPoP để gắn token với thiết bị |
 | CLI / thiết bị TV | Device Authorization Grant (RFC 8628) |
+
+---
+
+## 9.1 Case study thực chiến từ Trip-Tracker (v0.3): Dual Cookie/Bearer & Admin Isolation
+
+Trip-Tracker vận hành đồng thời **Web App (`apps/web`, `:3000`)**, **iOS Mobile App (`apps/mobile`)**, và **Admin Portal tách biệt (`apps/admin`, `:3100`)** trên một lớp session opaque thống nhất nhưng cô lập nghiêm ngặt theo ngữ cảnh rủi ro:
+
+### 1. Consumer Web Cookie & Sliding Renewal (`apps/web/src/server/auth/session.ts`)
+
+- **Lưu hash, không lưu raw token**: `createSession()` sinh `rawToken = generateSecureToken(32)` (256 bit CSPRNG), băm `sessionId = sha256Hex(rawToken)` làm khóa chính `sessions.id` trong PostgreSQL/PGlite. Kể cả khi DB bị dump, kẻ tấn công không tái tạo được `rawToken`.
+- **Cookie prefix chuẩn bảo mật**: Trong production HTTPS (`isHttpsApp`), dùng `PROD_SESSION_COOKIE_NAME = '__Host-trip_session'` (local dev: `DEV_SESSION_COOKIE_NAME = 'trip_session'`), cấu hình `httpOnly: true`, `sameSite: 'lax'`, `path: '/'`, không đặt `Domain`.
+- **Sliding renewal + `lastUsedAt` write throttle**:
+  - `SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000` (30 ngày).
+  - Chỉ gia hạn `expiresAt` khi thời gian còn lại `< SESSION_RENEW_THRESHOLD_MS` (`15` ngày) trong `validateSessionToken()`.
+  - Để tránh viết DB ở mỗi request đọc, cập nhật `lastUsedAt` bị throttle **5 phút** (`now - session.lastUsedAt > 5 * 60 * 1000` và kiểm tra thêm `lastUsedWriteAt` Map in-memory).
+- **Giới hạn phiên đồng thời**: `MAX_ACTIVE_SESSIONS_PER_USER = 10`. Khi tạo phiên mới vượt quá 10, `createSession()` tự động thu hồi các phiên cũ nhất sắp xếp theo `desc(sessions.lastUsedAt), desc(sessions.createdAt)`.
+
+### 2. Mobile `Authorization: Bearer` & Miễn trừ CSRF có điều kiện (`csrf.ts`)
+
+- `extractAuthTokenFromRequest()` ưu tiên đọc `Authorization: Bearer <token>` trước cookie.
+- Endpoint `POST /api/auth/mobile/login` (`apps/web/src/app/api/auth/mobile/login/route.ts`) tạo session với `deviceKind = 'ios'` và trả `{ requiresMfa: false, accessToken: result.rawToken, tokenType: 'Bearer', expiresAt, user }` (không gắn cookie).
+- Trong `verifyCsrfOrigin()` (`apps/web/src/server/auth/csrf.ts`), các request mang thuần `Authorization: Bearer` **được miễn kiểm tra `Origin`/`Referer`** vì Bearer token không tự động đính kèm bởi trình duyệt (ambient authority). Ngược lại, mọi mutation dùng cookie (`POST/PUT/PATCH/DELETE`) đều phải khớp `Origin`/`Referer` với `APP_URL`, `Host`, hoặc `X-Forwarded-Host` — nếu sai trả `403 CSRF_REJECTED`.
+
+### 3. Cô lập hoàn toàn phiên Admin (`packages/server-core/src/`)
+
+`apps/admin` (`:3100`) **không dùng chung cookie với `apps/web`** (`:3000`). Cơ chế chuyển tiếp và phiên quản trị được tách qua 3 module trong `packages/server-core`:
+
+- **60s Single-Use Handoff (`admin-handoff.ts`)**: Admin đã đăng nhập trên Web gọi `POST /api/admin/handoff` (`roles: ['admin']`, rate limit 20/60s) để ký token `base64url(payload).base64url(HMAC-SHA256)` chứa `nonce` 16 byte hex và `ADMIN_HANDOFF_TTL_SEC = 60`. Khi redirect sang `apps/admin`, `POST /api/auth/handoff` xác minh chữ ký bằng `crypto.timingSafeEqual`, kiểm tra `iat`/`exp`, và tiêu thụ `nonce` một lần duy nhất trong `createNonceReplayStore(120_000, 10_000)` (`HANDOFF_REPLAYED` / `HANDOFF_EXPIRED`).
+- **Admin Session siêu chặt (`admin-security.ts`)**: Cookie riêng `ADMIN_PROD_SESSION_COOKIE_NAME = '__Host-trip_admin_session'` với `sameSite: 'strict'`, `ADMIN_SLIDING_TTL_MS = 15 * 60 * 1000` (15 phút idle), `ADMIN_ABSOLUTE_TTL_MS = 8 * 60 * 60 * 1000` (8 giờ tuyệt đối), `ADMIN_MAX_SESSIONS_PER_USER = 3`. Đặc biệt, `verifyAdminCsrfOrigin()` **KHÔNG BAO GIỜ miễn trừ Bearer token** cho các route mutation của Admin BFF.
+- **3 Chế độ triển khai Fail-Closed (`cf-access.ts`)**: `ADMIN_DEPLOYMENT_MODES = ['loopback', 'cloudflare-access', 'session-handoff']`. `validateAdminStartupSecurity()` buộc crash fail-closed nếu thiếu khóa ký hoặc chạy `pglite` ở production. Ở chế độ `cloudflare-access`, `verifyCloudflareAccessJwt()` bắt buộc `alg === 'RS256'` + `kid`, kiểm tra `exp`/`nbf`/`iss`/`aud`, và cache JWKS từ `https://<teamDomain>/cdn-cgi/access/certs` trong `JWKS_CACHE_TTL_MS = 15 * 60 * 1000` (có singleflight `jwksInFlight` và force-refresh khi gặp `kid` lạ).
+
+```mermaid
+sequenceDiagram
+    participant B as "Browser (Admin)"
+    participant W as "apps/web (:3000)"
+    participant A as "apps/admin (:3100)"
+    participant S as "NonceReplayStore + DB"
+
+    B->>W: "POST /api/admin/handoff (cookie __Host-trip_session, role=admin)"
+    W->>W: "signAdminHandoffToken (TTL=60s, 16-byte nonce, HMAC-SHA256)"
+    W-->>B: "200 { redirectUrl }"
+    B->>A: "POST /api/auth/handoff { token } (Origin = apps/admin)"
+    A->>A: "verifyAdminCsrfOrigin() (no Bearer exemption)"
+    A->>S: "verifyAdminHandoffToken() + consume nonce (single-use)"
+    alt "Hết hạn >60s hoặc nonce đã dùng"
+        S-->>A: "HANDOFF_EXPIRED / HANDOFF_REPLAYED"
+        A-->>B: "403 Forbidden (HANDOFF_EXPIRED / HANDOFF_REPLAYED)"
+    else "Hợp lệ"
+        A->>S: "Tạo admin session (cap=3, sliding=15m, abs=8h)"
+        A-->>B: "200 + Set-Cookie __Host-trip_admin_session (SameSite=Strict)"
+    end
+```
+
+---
+
+## 9.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Valkey/Redis Hot Session Cache + `user_ver`** | Khi DB đọc `sessions` ở mỗi request vượt >20% CPU primary hoặc chạy nhiều pod Web | Thêm đồng bộ invalidation giữa Redis và Postgres; cần HA cho Valkey | (1) Cache `sess:<sha256>` trong Valkey TTL 15 phút (fallback đọc PG nếu miss); (2) Lưu `user_ver` để thu hồi tức thì toàn bộ phiên khi đổi mật khẩu/role; (3) Batch cập nhật `lastUsedAt` |
+| **Nhánh B — Short-Lived JWT + Refresh Token Family cho Mobile** | Khi tách API gateway/microservice hoặc cần xác thực offline tại edge | Tăng phức tạp `refresh_tokens` table + `FOR UPDATE` reuse detection & xoay JWKS (`kid`) | (1) Giữ Web dùng cookie `__Host-trip_session` (BFF); (2) Chuyển `apps/mobile` từ opaque 30d sang Access JWT 15 phút (EdDSA/ES256) + Refresh Token xoay vòng phát hiện reuse; (3) Public `/.well-known/jwks.json` |
+| **Nhánh C — Sender-Constrained Tokens (DPoP / mTLS)** | Khi yêu cầu tuân thủ tài chính/zero-trust cao, chống đánh cắp Bearer token từ thiết bị | Client Mobile phải sinh cặp khóa trong Secure Enclave/Keystore và ký proof mỗi request | (1) Triển khai DPoP (RFC 9449) gắn `jkt` thumbprint vào session/token của `apps/mobile`; (2) Bật mTLS cho kết nối giữa Edge proxy và `apps/admin` nội bộ |
 
 ---
 

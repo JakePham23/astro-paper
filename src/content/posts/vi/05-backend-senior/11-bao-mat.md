@@ -2,6 +2,7 @@
 title: "Bảo mật backend"
 description: "nắm các lớp tấn công phổ biến theo OWASP và cách phòng thủ cụ thể ở backend; quản lý bí mật, mã hóa, dữ liệu cá nhân (bao gồm Nghị định 13/2023/NĐ-CP), chuỗi cung ứng, upload..."
 pubDatetime: 2026-11-18T22:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -11,8 +12,32 @@ tags:
 # Bảo mật backend
 
 **Mục đích:** nắm các lớp tấn công phổ biến theo OWASP và cách phòng thủ cụ thể ở backend; quản lý bí mật, mã hóa, dữ liệu cá nhân (bao gồm Nghị định 13/2023/NĐ-CP), chuỗi cung ứng, upload file, log, threat modeling và kiểm thử bảo mật.
-**Phạm vi công nghệ:** ví dụ TypeScript/Node + PostgreSQL; nguyên lý áp dụng cho mọi stack.
-**Liên quan:** [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Phạm vi công nghệ:** ví dụ TypeScript/Node + PostgreSQL (LearnHub + **Case study thực chiến từ Trip-Tracker `v0.3`**); nguyên lý áp dụng cho mọi stack.
+**Liên quan:** [00-README.md](00-README.md) · [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Hạ tầng & DB liên quan:** [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md) · [03-load-balancer-reverse-proxy.md](../07-he-thong-server/03-load-balancer-reverse-proxy.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Web Security Knowledge: OWASP Top 10, HTTPS/TLS, CORS, CSP, Rate Limiting, Secure Headers) · [`roadmap.sh/api-design`](https://roadmap.sh/api-design) (API Security & Rate Limiting)
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Backend Security & Privacy Engineering (/backend: Web Security + /api-design)
+├── 1. Edge & Network Perimeter Defense
+│   ├── Origin Lockdown (Cloudflare + cloudflared + Caddyfile)
+│   └── L7 Edge Gatekeeper (middleware.ts: block /.git/.env, X-Origin-Verify, scraper UAs)
+├── 2. Ingress Hardening & Anti-Abuse
+│   ├── Rightmost-trusted XFF + CGNAT ipHmac (no raw PII in rate-limit keys)
+│   ├── Streaming 413 payload cap (reader.cancel()), enumerationGuard, Honeypot 24h ban
+│   └── Atomic MVCC Rate Limiting (PostgresAtomicRateLimitStore vs Redis Lua)
+├── 3. OWASP Top 10 / API Top 10 & Cryptography
+│   ├── Injection, SSRF DNS-rebinding guard, Mass Assignment, CORS/CSRF/CSP headers
+│   └── Argon2id, SHA-256 token hashes, AES-256-GCM secrets, timingSafeEqual
+├── 4. Internal S2S & Supply Chain
+│   ├── Signed HMAC RPC (EXTERNAL_INGRESS_FORBIDDEN, 60s skew, NonceReplayStore)
+│   └── Lockfile integrity, SHA-pinned Actions, Semgrep/Trivy/gitleaks, safe uploads
+└── 5. Privacy Engineering (Decree 13/2023/NĐ-CP)
+    ├── Explicit consent, rotating daily HMAC salts (analytics_daily_salts)
+    └── k-anonymity (HAVING COUNT(DISTINCT user_id) >= 5), sync erasure & retention purge
+```
 
 ---
 
@@ -304,6 +329,68 @@ Làm threat modeling ở giai đoạn thiết kế mỗi tính năng có dữ li
 | Fuzzing input | Schemathesis (từ OpenAPI) | CI/định kỳ |
 | Pentest | Bên thứ ba | Trước release lớn, hằng năm |
 | IaC scan | Checkov, tfsec | Mỗi PR hạ tầng |
+
+---
+
+## 13.1 Case study thực chiến từ Trip-Tracker (v0.3): Defense-in-Depth 7 Lớp, CGNAT `ipHmac`, Streaming `413`, Honeypot, HMAC RPC & Nghị định 13/2023
+
+Bên cạnh checklist chung của LearnHub, Trip-Tracker (`v0.3`) triển khai một chuỗi phòng thủ 7 lớp chạy thực tế trên Next.js Edge + Node.js + PostgreSQL (chi tiết hạ tầng proxy xem thêm [03-load-balancer-reverse-proxy.md](../07-he-thong-server/03-load-balancer-reverse-proxy.md) và bảo mật DB tại [11-bao-mat-database.md](../06-database-chuyen-sau/11-bao-mat-database.md)):
+
+```mermaid
+flowchart TD
+    L1["Lop 1: Cloudflare Edge WAF + Turnstile (feedback.ts)"] --> L2["Lop 2: cloudflared + Caddyfile + docker-compose.prod.yml\n(an IP origin, dong port DB/Admin khoi Internet)"]
+    L2 --> L3["Lop 3: middleware.ts (Edge L7 Gatekeeper)\nChan /.git/.env/*.map, X-Origin-Verify, scraper UAs, Referrer-Policy"]
+    L3 --> L4["Lop 4: crypto.ts + guard.ts Ingress\nRightmost XFF -> ipHmac, ban:ip 24h, enumerationGuard (10x404/5m)"]
+    L4 --> L5["Lop 5: http.ts readJsonBody()\nStreaming byte cap 256 KiB -> reader.cancel() -> 413"]
+    L5 --> L6["Lop 6: hmac-rpc.ts Internal RPC\nChan external proxy headers (403 EXTERNAL_INGRESS_FORBIDDEN) + 60s skew + nonce store"]
+    L6 --> L7["Lop 7: analytics.ts (Nghi dinh 13/2023/ND-CP)\nOpt-in consent + analytics_daily_salts (24h) + k-anonymity >= 5"]
+```
+
+### 1. Edge L7 Gatekeeper (`apps/web/src/middleware.ts`)
+
+- Chạy thuần Web Standard APIs (0 import Node.js/DB/Argon2 để Edge Runtime biên dịch sạch).
+- Chặn ngay ở biên (`404`): `/.git*`, `/.env*`, `*.map`, `/docs/*`, `/graphify-out/*`, `/scratch/*`, `/legacy-vite/*`.
+- Gỡ bỏ các header giả mạo từ client (`x-bot-suspicion`, `x-trip-trusted-ip` trừ khi `TRUSTED_PROXY_MODE === 'caddy'`).
+- Trong production khi có `CLOUDFLARE_ORIGIN_SECRET`, bắt buộc so khớp constant-time `x-origin-verify` (chống đánh trực tiếp IP gốc, chỉ trừ `/api/health*`).
+- Chặn các bot quét lỗ hổng / AI scraper (`sqlmap`, `nikto`, `nuclei`, `scrapy`, `gptbot`, `claudebot`, `bytespider`, ...) trên `/api/*` (`403 FORBIDDEN`).
+- Gắn `Referrer-Policy: no-referrer` trên `NO_REFERRER_PREFIXES` và `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet` trên route riêng tư/API.
+
+### 2. Rightmost-Trusted XFF, CGNAT `ipHmac` & Rate Limit Store (`crypto.ts`, `rate-limit-store.ts`)
+
+- `resolveTrustedClientIp()` hỗ trợ 4 chế độ (`none | cloudflare | caddy | cidr`). Ở chế độ `cloudflare`, tin fail-closed sau khi qua `x-origin-verify`; với reverse proxy/CIDR, duyệt `X-Forwarded-For` **từ phải sang trái** và bỏ qua các hop thuộc dải proxy tin cậy (`isIpInCidrs()`), tránh kẻ tấn công nhồi IP giả ở đầu danh sách.
+- **Bảo vệ người dùng CGNAT & không lưu PII thô**: `extractIpPrefix()` cắt về `/24` (IPv4) hoặc `/48` (IPv6) để ghi vào `audit_log`; còn `computeIpHmac()` băm IP gốc chính xác bằng HMAC-SHA256 (32 ký tự hex) làm khóa rate limit — vừa không gom nhầm hàng nghìn người dùng di động chung CGNAT vào một bucket, vừa không lưu IP gốc dạng plaintext.
+- Store hiện hành gồm `MemoryRateLimitStore` (LRU tối đa 50k khóa) và `PostgresAtomicRateLimitStore` (`INSERT ... ON CONFLICT DO UPDATE` nguyên tử) kèm `shouldSampleRateLimitLog()` (chỉ log khi mới bị block hoặc mẫu 1/100 lượt). *(Ghi chú ground-truth: driver `'redis'` mới có trong enum `packages/shared/src/env.ts`; `RedisRateLimitStore` chưa được triển khai trong `rate-limit-store.ts`.)*
+
+### 3. Streaming `413` Body Cap, `enumerationGuard` & Bẫy Honeypot (`http.ts`, `guard.ts`, `catalog-export/route.ts`)
+
+- **Chống JSON Bomb (`http.ts`)**: `readJsonBody()` không chờ đọc hết payload rồi mới check dung lượng; nó đọc từng chunk từ `request.body.getReader()`, cộng dồn byte và gọi ngay **`reader.cancel()`** rồi ném **`413 PAYLOAD_TOO_LARGE`** ngay khi vượt `DEFAULT_MAX_JSON_BYTES = 256 * 1024` (256 KiB).
+- **`enumerationGuard` (`guard.ts`)**: Các endpoint nhạy cảm với dò tìm token (share link, invite, lookup) bật `enumerationGuard: true`. Khi một `ipHmac` dính `ENUM_404_MAX = 10` lần `404` trong `5` phút, hệ thống chặn `15` phút (`429 RATE_LIMITED`).
+- **Honeypot (`GET /api/public/catalog-export`)**: Đường dẫn bị cấm trong `robots.ts`; bất kỳ crawler tự động nào chạm vào đều bị `store.consume('ban:ip:' + ipHmac)` khóa **24 giờ**, ghi `audit_log` sự kiện `security.honeypot_triggered`, và bị chặn ngay ở tầng `enforceIngressGuards()` trên mọi route khác.
+
+### 4. Internal HMAC RPC & Cô lập Ingress (`packages/server-core/src/hmac-rpc.ts` & `internal-admin-rpc.ts`)
+
+- `dispatchInternalAdminRpc()` (`apps/web/src/server/internal-admin-rpc.ts`) từ chối cứng `404` ngay từ đầu nếu `NODE_ENV === 'production'` hoặc `DATABASE_DRIVER === 'postgres'` (chỉ phục vụ chế độ `pglite` local/hybrid).
+- `verifyAdminRpcRequest()` (`hmac-rpc.ts`):
+  1. Từ chối **`403 EXTERNAL_INGRESS_FORBIDDEN`** nếu phát hiện bất kỳ header proxy ngoài nào (`cf-connecting-ip`, `cf-ray`, `x-forwarded-for`, `x-real-ip`).
+  2. Bắt buộc `MIN_ADMIN_INTERNAL_SECRET_LENGTH = 32`, kiểm tra độ lệch thời gian `DEFAULT_HMAC_MAX_SKEW_MS = 60_000` (60 giây).
+  3. So khớp `crypto.timingSafeEqual` trên chuỗi canonical `METHOD\nPATH\nTIMESTAMP\nNONCE\nACTOR_ID\nACTOR_ROLE\nBODY_SHA256` và tiêu thụ nonce một lần trong `createNonceReplayStore(120_000, 20_000)`.
+
+### 5. Privacy Engineering theo Nghị định 13/2023/NĐ-CP (`analytics.ts` & `postgres-analytics-queries.ts`)
+
+- **Opt-in consent**: Chỉ thu thập khi user đồng ý trong `user_event_consents` (`hasUserConsented`), lọc metadata qua `sanitizeAnalyticsMetadata`.
+- **Rotating 24h Salt**: Bảng `analytics_daily_salts` xoay salt HMAC theo chu kỳ 24 giờ UTC để sinh `sessionBucket` 16 ký tự (`computeSessionBucket()`), ngăn liên kết chéo ngày giữa các phiên ẩn danh.
+- **k-Anonymity (`>= 5`)**: Các truy vấn tìm kiếm rỗng (`library.search_empty`) bắt buộc `HAVING COUNT(DISTINCT e.user_id) >= ANALYTICS_SEARCH_GAP_K_ANONYMITY` (`5`) ở cả `analytics.ts` và `postgres-analytics-queries.ts` để không làm lộ truy vấn riêng tư của cá nhân.
+- **Tự xóa & Hết hạn**: `deleteUserAnalyticsHistory()` xóa theo yêu cầu chủ thể; `purgeExpiredAnalyticsData()` dọn raw events sau **90 ngày**, daily salts sau **24 giờ**, và rollups sau **24 tháng**.
+
+---
+
+## 13.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Distributed Valkey Sliding-Window Rate Limiter + Auth Turnstile** | Khi chạy nhiều pod Web khiến `MemoryRateLimitStore` bị phân mảnh và chi phí ghi DB của `PostgresAtomicRateLimitStore` tăng cao | Phụ thuộc thêm cụm Valkey HA; cần thiết kế chế độ degrade fail-open/fail-closed cho route không nhạy cảm | (1) Triển khai `RedisRateLimitStore` (cho driver `'redis'` đã khai báo sẵn trong `env.ts`) bằng Lua sliding-window atomic; (2) Gắn `defaultVerifyTurnstile` vào `/api/auth/login`, `/api/auth/register` |
+| **Nhánh B — Automated CI Security Gates (SAST / SCA / Fuzzing)** | Khi số lượng contributor/AI agent tăng mạnh và cần ngăn chặn lỗ hổng trước khi merge vào `main` | Tăng thời gian chạy CI thêm ~2–4 phút và cần lọc false positive định kỳ | (1) Bổ sung `gitleaks`, `Semgrep` (chặn `sql.raw` / unsafe `dangerouslySetInnerHTML`), `Trivy` quét image `Dockerfile.*`; (2) Thêm Schemathesis contract fuzzing dựa trên OpenAPI spec |
+| **Nhánh C — Zero-Trust mTLS / SPIFFE & KMS Envelope Encryption** | Khi triển khai multi-service trên Kubernetes hoặc xử lý dữ liệu thanh toán / định danh nhạy cảm cao | Vận hành Service Mesh (Cilium/Istio) hoặc KMS (AWS KMS / HashiCorp Vault) và quy trình xoay DEK/KEK | (1) Thay shared secret tĩnh giữa `worker` ↔ `web` bằng mTLS SPIFFE workload identity; (2) Chuyển `AUTH_ENCRYPTION_KEY` sang KMS Envelope Encryption hỗ trợ xoay `kid` không downtime |
 
 ---
 

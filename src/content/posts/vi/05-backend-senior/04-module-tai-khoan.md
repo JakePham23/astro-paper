@@ -2,6 +2,7 @@
 title: "Module tài khoản: đăng ký, đăng nhập/đăng xuất, mật khẩu, email, hồ sơ, xóa tài khoản"
 description: "thiết kế đầy đủ module tài khoản của LearnHub ở mức có thể giao cho agent làm và review được: endpoint, bảng dữ liệu, luồng, trường hợp biên, lỗi hay gặp."
 pubDatetime: 2026-11-19T05:00:00Z
+modDatetime: 2026-12-01T04:00:00Z
 featured: false
 tags:
   - backend
@@ -10,9 +11,31 @@ tags:
 # Module tài khoản: đăng ký, đăng nhập/đăng xuất, mật khẩu, email, hồ sơ, xóa tài khoản
 
 **Mục đích:** thiết kế đầy đủ module tài khoản của LearnHub ở mức có thể giao cho agent làm và review được: endpoint, bảng dữ liệu, luồng, trường hợp biên, lỗi hay gặp.
-**Liên quan:** [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Liên quan:** [00-README.md](00-README.md) · [01-authentication.md](01-authentication.md) · [02-session-token.md](02-session-token.md) · [03-phan-quyen.md](03-phan-quyen.md) · [07-thiet-ke-database.md](07-thiet-ke-database.md) · [08-thiet-ke-api.md](08-thiet-ke-api.md) · [10-messaging-kafka.md](10-messaging-kafka.md) · [11-bao-mat.md](11-bao-mat.md) · [12-observability-reliability.md](12-observability-reliability.md) · [13-checklist-review-backend.md](13-checklist-review-backend.md)
+**Roadmap.sh:** [`roadmap.sh/backend`](https://roadmap.sh/backend) (Web Security, Relational Databases, Message Brokers) · [`roadmap.sh/api-design`](https://roadmap.sh/api-design) (Authentication, Idempotency, Data Export, Concurrency)
 
-> Ví dụ TypeScript + PostgreSQL + Redis; luồng và quy tắc áp dụng cho mọi stack. Email/địa chỉ trong ví dụ là placeholder.
+> Ví dụ nền dùng TypeScript + PostgreSQL + Redis cho LearnHub, kết hợp **Case study thực chiến từ Trip-Tracker (`v0.3`)** (Capability URLs chống lộ `Referer`, Streaming PKZIP `0x0808`, xóa tài khoản đồng bộ theo Nghị định 13/2023 và `audit_log` append-only). Email/địa chỉ trong ví dụ là placeholder.
+
+### Bản đồ kiến thức (Knowledge Tree)
+
+```text
+Account Module Lifecycle (/backend + /api-design)
+├── 1. Registration & Email Verification
+│   ├── Email normalization, UNIQUE index race (23505), anti-enumeration (202)
+│   └── One-time SHA-256 tokens + POST verification (anti-scanner pre-fetch)
+├── 2. Password Reset, Change & Magic Link (Capability URLs)
+│   ├── Referrer-Policy: no-referrer, X-Robots-Tag: noindex, host from APP_URL
+│   └── Revoke all sessions + RealtimeHub + increment security_version
+├── 3. Profile, Avatar & Optimistic Concurrency
+│   ├── JSON Merge Patch (null vs undefined), allowlist DTO, version / If-Match
+│   └── Presigned PUT or bounded Sharp EXIF-strip pipeline
+├── 4. Data Portability & Erasure (Decree 13/2023 / GDPR)
+│   ├── Streaming PKZIP (flag 0x0808, O(1) RAM) omitting secret columns
+│   └── Sync PII scrubbing + anonymize (ANONYMOUS_AUTHOR_USER_ID) vs 30d grace
+└── 5. Session Cap & Immutable Audit
+    ├── MAX_ACTIVE_SESSIONS_PER_USER eviction
+    └── Append-only audit_log with recursive secret redaction
+```
 
 ---
 
@@ -121,7 +144,7 @@ sequenceDiagram
     C->>A: POST /v1/auth/register {email, password, display_name, captcha?}
     A->>A: validate, chuẩn hóa email, kiểm tra mật khẩu đã lộ
     A->>A: hash mật khẩu (Argon2id) — trước transaction
-    A->>D: BEGIN; INSERT users; INSERT user_profiles; INSERT account_tokens(verify_email); INSERT outbox(email.verify); COMMIT
+    A->>D: BEGIN · INSERT users · INSERT user_profiles · INSERT account_tokens(verify_email) · INSERT outbox(email.verify) · COMMIT
     alt trùng email (unique violation 23505)
         A->>D: INSERT outbox(email.already_registered) cho chủ email
     end
@@ -194,7 +217,7 @@ sequenceDiagram
     A->>A: rate limit (IP + email)
     A->>D: tìm user active theo email_normalized
     opt có user
-        A->>D: vô hiệu token reset cũ; INSERT token mới (hash, 30 phút); outbox
+        A->>D: vô hiệu token reset cũ · INSERT token mới (hash, 30 phút) · outbox
     end
     A-->>C: 202 (luôn giống nhau)
     M->>C: thư chứa link /reset-password?token=...
@@ -312,7 +335,7 @@ sequenceDiagram
     A->>A: kiểm tra key thuộc đúng user (prefix uploads/tmp/{uid}/)
     A->>W: sự kiện avatar.uploaded
     W->>S: tải về, kiểm tra magic bytes, quét malware, decode lại ảnh (xóa EXIF/GPS), resize 64/256/512, lưu avatars/{uid}/{hash}.webp
-    W->>A: cập nhật avatar_key; xóa file tạm
+    W->>A: cập nhật avatar_key, xóa file tạm
 ```
 
 Lý do: upload trực tiếp lên storage giảm tải API server ở quy mô lớn; **không tin** `Content-Type` client gửi; decode-encode lại ảnh loại bỏ payload ẩn và metadata vị trí; tên file do server sinh (chống path traversal); phục vụ qua CDN với `Content-Type` cố định và `Content-Disposition` phù hợp; bucket tạm có lifecycle rule xóa sau 24 giờ.
@@ -385,6 +408,49 @@ Kết hợp: soft delete trong grace period → ẩn danh hóa/xóa thật khi h
 | `admin.user_suspended`, `admin.role_changed`, `admin.impersonation_started` | actor, lý do, ticket |
 
 Audit chỉ ghi thêm, lưu tối thiểu 1 năm (theo chính sách), tách quyền đọc, không chứa bí mật.
+
+---
+
+## 9.1 Case study thực chiến từ Trip-Tracker (v0.3): Capability URLs, Streaming ZIP Export & Synchronous Erasure
+
+### 1. Capability URLs & Chống Scanner Pre-fetch (`services/auth.ts` + `middleware.ts`)
+
+- Các luồng `verifyEmail` (`POST /api/auth/verify-email`), `requestPasswordReset` / `resetPassword` (`POST /api/auth/reset-password`) và `requestMagicLink` / `consumeMagicLink` (`POST /api/auth/magic-link/verify`) đều tiêu thụ token bằng **request `POST` JSON body (`csrf: true`)** từ trang frontend thay vì tiêu thụ trực tiếp trên `GET` link trong email — chặn hoàn toàn việc trình quét link bảo mật (Outlook Safe Links, Google Scanner) vô tình làm mất hiệu lực token trước khi user kịp bấm.
+- Tại tầng Edge (`apps/web/src/middleware.ts`), mọi route thuộc `NO_REFERRER_PREFIXES = ['/s/', '/join/', '/verify-email', '/reset-password', '/magic-link', '/api/media/']` được gắn bắt buộc header `Referrer-Policy: no-referrer` và `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet` để token/share-link không bao giờ lọt vào header `Referer` hay chỉ mục tìm kiếm.
+- Khi `resetPassword()` thành công: đánh dấu đã dùng **toàn bộ** token `reset_password` còn mở, xóa **toàn bộ** `sessions` của user và thu hồi kết nối `RealtimeHub` (SSE) đang hoạt động.
+
+### 2. Streaming ZIP Export $O(1)$ RAM (`api/account/export/route.ts` + `services/account.ts` + `media/zip.ts`)
+
+- `GET /api/account/export?format=json|zip` trả header `Cache-Control: no-store` và `X-Content-Type-Options: nosniff`.
+- `exportAccountData()` lọc tường minh các cột bí mật (`passwordHash`, `totpSecretEnc`, `sessions`, `recoveryCodes`, `shareTokenHash`) và kèm thông tin consent + sự kiện analytics của chính user.
+- Khi chọn `format=zip`, `streamAccountExportZip()` nạp lười từng ảnh `photos/<id>.webp` từ đĩa qua `createZipArchiveStream()` (`apps/web/src/server/media/zip.ts`). Bộ đóng gói PKZIP tự viết này dùng cờ **`STREAMING_FLAGS = 0x0808`** (Bit 3 Data Descriptor `0x08074b50` + Bit 11 UTF-8) kết hợp `zlib.createDeflateRaw()`, đẩy từng chunk thẳng vào `ReadableStream<Uint8Array>` mà **không cần buffer toàn bộ ảnh trong RAM Node.js**.
+
+### 3. Xóa tài khoản đồng bộ theo Nghị định 13/2023 & Audit Append-Only (`services/account.ts` + `services/audit.ts`)
+
+```mermaid
+flowchart LR
+    REQ["POST /api/account/delete\n(password verify if passwordHash)"] --> TX["withTransaction()"]
+    TX --> PUB{"publishedPostsAction?"}
+    PUB -->|"'delete'"| DELPOST["Soft-delete / delete user posts"]
+    PUB -->|"'anonymize'"| ANON["Re-assign authorId -> ANONYMOUS_AUTHOR_USER_ID\n(00000000-0000-0000-0000-000000000000)"]
+    TX --> SCRUB["Scrub users row:\ndeleted-<12hex>@deleted.invalid + deletedAt = now"]
+    TX --> PII["Sync delete Decree 13 tables:\nweb_analytics_events, user_events, user_event_consents"]
+    TX --> REV["Revoke sessions, auth_tokens, OAuth, push"]
+    SCRUB & PII & REV --> POST["Post-commit: delete disk photos + revoke RealtimeHub"]
+```
+
+- **Xóa đồng bộ tức thì**: Thay vì chờ grace period 30 ngày, `deleteAccount()` xác minh Argon2id password (nếu có), xử lý bài viết công khai theo lựa chọn (`delete` hoặc `anonymize` chuyển về `ANONYMOUS_AUTHOR_USER_ID`), xóa đồng bộ `web_analytics_events`, `user_events`, `user_event_consents` (đáp ứng quyền xóa theo Điều 16 Nghị định 13/2023/NĐ-CP), ẩn danh hóa bản ghi `users` thành `deleted-<12hex>@deleted.invalid` + `deletedAt = now`, rồi mới xóa file vật lý trên đĩa và ngắt SSE `RealtimeHub` sau khi transaction commit.
+- **Session cap & Audit log**: `createSession()` (`session.ts`) giữ tối đa `MAX_ACTIVE_SESSIONS_PER_USER = 10` (evict phiên cũ nhất). `recordAuditLog()` (`services/audit.ts`) ghi vào bảng `audit_log` theo thiết kế append-only (không có API update/delete) và chạy `sanitizeAuditPayload()` đệ quy (tối đa depth 5) thay mọi key khớp `/(token|secret|password|cookie|authorization|hash|totp|key)/i` thành `'[REDACTED]'`.
+
+---
+
+## 9.2 Nhánh phát triển tiếp theo (Future Evolution Branches)
+
+| Nhánh tiến hóa | Ngưỡng kích hoạt (Trigger) | Đánh đổi (Trade-offs) | Lộ trình nâng cấp từ Trip-Tracker `v0.3` |
+|---|---|---|---|
+| **Nhánh A — Async S3/R2 Export Job + Presigned URL** | Khi dung lượng ảnh export của 1 user vượt vài trăm MB khiến HTTP request giữ connection quá lâu | Thêm trạng thái job (`pending`/`ready`), chi phí Object Storage + vòng đời dọn file 7 ngày | (1) Đẩy `account.export` sang `apps/worker` (`pg-boss`); (2) Stream `createZipArchiveStream()` thẳng lên S3/R2 Multipart Upload; (3) Trả presigned download URL sống 7 ngày kèm step-up auth |
+| **Nhánh B — 30-Day Grace Period + Undo Recovery Flow** | Khi tỷ lệ user xóa nhầm tài khoản hoặc yêu cầu khôi phục từ CSKH tăng cao | Phải duy trì trạng thái `pending_deletion`, lọc kỹ toàn bộ query đọc, và chỉ xóa PII thật sau 30 ngày | (1) Thêm trạng thái `pending_deletion` + token hủy xóa (TTL 30 ngày); (2) Chạy job `cleanup.hourly` (`apps/worker`) thực thi `deleteAccount()` thật khi quá hạn |
+| **Nhánh C — Dedicated PII Vault & Cross-Service `user.deleted` Outbox** | Khi tách thành nhiều service (Billing, Notification, Search) cần xóa đồng bộ đa kho dữ liệu | Tăng độ phức tạp eventual consistency và đối soát xóa trên backup/analytics warehouse | (1) Chuyển PII nhạy cảm vào PII Vault tách bảng; (2) Phát sự kiện `user.deleted` qua Transactional Outbox → Kafka/Redis Streams để Search/Analytics consumer tự dọn |
 
 ---
 
